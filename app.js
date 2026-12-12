@@ -151,9 +151,42 @@ const state = {
   fccmIdx: 0,
   fccmAnswers: {},
   fccmFlags: {},
+  fccmRevealed: {},
   fccmSubmitted: false,
   fccmSecondsLeft: 30 * 60,
+  fccmQSecondsLeft: 150,
+  fccmExamAutoAdvance: true,
+  fccmExamConfirmOpen: false,
+  fccmExamOnlyWrong: true,
+  fccmExamSeriesOpen: false,
+  fccmExamStartTs: 0,
   fccmTimerId: null,
+  fccmStudy: (() => {
+    try {
+      const p = JSON.parse(localStorage.getItem('fidic_fccm_study_v1') || '{}');
+      return { res: p.res || {}, mark: p.mark || {} };
+    } catch {
+      return { res: {}, mark: {} };
+    }
+  })(),
+  fccmExamSeriesRes: (() => {
+    try {
+      return JSON.parse(localStorage.getItem('fidic_fccm_ex_series_v1') || '{}');
+    } catch {
+      return {};
+    }
+  })(),
+  fccmFilters: { topic: '', wrong: false, mark: false, flag: false },
+  fccmShelfOpen: false,
+  fccmShuffleSeed: 0,
+  fccmQuiz: null,
+  fccmSearchQuery: '',
+  fccmArtifactData: null,
+  fccmArtifactSets: [],
+  fccmArtifactQuestions: [],
+  fccmArtifactExams: [],
+  fccmArtifactLoading: false,
+  fccmArtifactError: '',
   fccmCustomQuestions: JSON.parse(localStorage.getItem('fidic_fccm_custom') || '[]'),
   fccmHistory: JSON.parse(localStorage.getItem('fidic_fccm_history') || '[]'),
   tocOpen: false,
@@ -1827,7 +1860,7 @@ async function renderLibrary() {
     return;
   }
 
-  const fileUrl = state.libBook === 'godwin' ? './data/books/godwin.json?v=41' : './data/books/seppala.json?v=41';
+  const fileUrl = state.libBook === 'godwin' ? './data/books/godwin.json?v=42' : './data/books/seppala.json?v=42';
   let bookData = state.bookCache[state.libBook];
   if (!bookData) {
     try {
@@ -2340,21 +2373,388 @@ async function renderLibrary() {
   renderReader();
 }
 
-function getFccmActiveQuestions() {
+const FCCM_ART_COLORS = {
+  GP: '#5b4b8a',
+  Procurement: '#3d6b5a',
+  'FCCM Mock Exam 1': '#2d4f7c',
+  'FIDIC 500Q Bank': '#7a2e3b',
+  'AAKK FCCM 100 MCQs': '#8a6a1f'
+};
+const FCCM_EX_COLORS = ['#c41e3a', '#c0872a', '#7d8a93', '#2d4f7c', '#3e7d6b', '#5b4b8a', '#9a5b2e', '#7a2e3b', '#356e8f', '#3a3631'];
+const FCCM_VERIFY_LABELS = ['Đồng ý với đáp án', 'Cần đối chiếu điều khoản gốc', 'Đáp án nên kiểm tra lại'];
+const FCCM_VERIFY_LABELS_EN = ['Verified Answer', 'Check Source Clause', 'Review Answer Key'];
+
+function fccmClauseColor(n) {
+  return ['#c41e3a', '#b8323f', '#a8433c', '#c0872a', '#b07a1e', '#7d8a93', '#6a7780', '#9a5b2e', '#3e7d6b', '#356e8f'][Math.abs(n) % 10];
+}
+
+function saveFccmStudy() {
+  try {
+    localStorage.setItem('fidic_fccm_study_v1', JSON.stringify(state.fccmStudy));
+  } catch {}
+}
+
+function saveFccmExamSeriesRes() {
+  try {
+    localStorage.setItem('fidic_fccm_ex_series_v1', JSON.stringify(state.fccmExamSeriesRes));
+  } catch {}
+}
+
+function normalizeFccmQuestion(q, meta = {}) {
+  const optsRaw = Array.isArray(q.opts) ? q.opts : Array.isArray(q.o) ? q.o : [];
+  const opts = optsRaw.map((o) =>
+    typeof o === 'string' ? { vi: '', en: o } : { vi: o.vi || '', en: o.en || o.vi || '' }
+  );
+  const ansList = Array.isArray(q.ansList)
+    ? q.ansList
+    : Array.isArray(q.a)
+    ? q.a
+    : Number.isInteger(q.ans)
+    ? [q.ans]
+    : [0];
+  const topicTag = q.t || q.clause || meta.shortName || '';
+  const bookGroup = q.t ? q.t.split(' · ')[0] : meta.bookGroup || '';
+  return {
+    id: q.id || `art-${q.s}-${q.n}`,
+    setId: meta.setId || q.setId || `art-${q.s}`,
+    setName: meta.shortName || q.setName || '',
+    num: q.num ?? q.n ?? 0,
+    clause: topicTag,
+    bookGroup,
+    qVi: q.qVi || '',
+    qEn: q.qEn || q.q || '',
+    opts,
+    ansList,
+    expVi: q.expVi || q.e || '',
+    expEn: q.expEn || '',
+    ref: q.ref || q.r || '',
+    verifyK: q.verifyK !== undefined ? q.verifyK : q.k ?? null,
+    isArtifact: Boolean(meta.isArtifact || q.s !== undefined)
+  };
+}
+
+function buildArtifactSetsAndExams(raw) {
+  const shortMap = {
+    'Clause 5 Design': 'Cl. 5 Thiết kế',
+    'Clause 5 Subcontractor': 'Cl. 5 Thầu phụ',
+    'FCCM Mock Exam 1': 'FCCM Mock 1',
+    'FIDIC 500Q Bank': 'Ngân hàng 500',
+    'AAKK FCCM 100 MCQs': 'AAKK 100',
+    Procurement: 'Đấu thầu'
+  };
+  const qsBySet = new Map();
+  const allNorm = raw.q.map((item) => {
+    const sMeta = raw.sets[item.s] || { id: item.s, name: `Set ${item.s}` };
+    const nq = normalizeFccmQuestion(item, {
+      setId: `art-${item.s}`,
+      shortName: sMeta.name,
+      isArtifact: true
+    });
+    if (!qsBySet.has(item.s)) qsBySet.set(item.s, []);
+    qsBySet.get(item.s).push(nq);
+    return nq;
+  });
+
+  const sets = raw.sets.map((s) => {
+    const isLarge = s.id >= 20;
+    const isClause = s.id >= 2 && s.id <= 19;
+    const level = isLarge ? 3 : isClause ? 2 : 1;
+    const levelBadge = level === 1 ? '⭐' : level === 2 ? '⭐⭐' : '⭐⭐⭐';
+    const clauseNum = parseInt(s.name.replace(/\D+/, ''), 10) || 0;
+    const shortName = shortMap[s.name] || s.name.replace('Clause ', 'Cl. ');
+    return {
+      id: `art-${s.id}`,
+      artId: s.id,
+      group: isLarge ? 'artifact-bank' : 'artifact-clause',
+      level,
+      levelBadge,
+      levelVi: isLarge ? 'Đề tổng hợp Artifact' : isClause ? 'Ôn theo Điều khoản (Artifact)' : 'Nền tảng (Artifact)',
+      levelEn: isLarge ? 'Artifact Comprehensive' : isClause ? 'Clause Study (Artifact)' : 'Foundations (Artifact)',
+      titleVi: s.title || s.name,
+      titleEn: s.title || s.name,
+      spineName: shortName,
+      spineColor: FCCM_ART_COLORS[s.name] || fccmClauseColor(clauseNum),
+      questions: qsBySet.get(s.id) || []
+    };
+  });
+
+  // Exact deterministic Mulberry32 shuffle (seed=2026) generating Đề 1..10
+  let x = 2026;
+  const rnd = () => {
+    x |= 0;
+    x = (x + 0x6d2b79f5) | 0;
+    let t = Math.imul(x ^ (x >>> 15), 1 | x);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const ix = allNorm.map((_, i) => i);
+  for (let i = ix.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rnd() * (i + 1));
+    [ix[i], ix[j]] = [ix[j], ix[i]];
+  }
+  const exams = [];
+  for (let k = 0; k * 100 < ix.length; k += 1) {
+    const slice = ix.slice(k * 100, k * 100 + 100).map((idx) => allNorm[idx]);
+    exams.push({
+      idx: k,
+      id: `art-ex-${k}`,
+      titleVi: `Đề Trộn Chuẩn ${k + 1} (${slice.length} câu)`,
+      titleEn: `Shuffled Mock Exam ${k + 1} (${slice.length} Qs)`,
+      color: FCCM_EX_COLORS[k % FCCM_EX_COLORS.length],
+      questions: slice
+    });
+  }
+  return { sets, allNorm, exams };
+}
+
+function ensureFccmArtifactBank() {
+  if (state.fccmArtifactData) return Promise.resolve();
+  if (state._fccmArtifactPromise) return state._fccmArtifactPromise;
+  state.fccmArtifactLoading = true;
+  state._fccmArtifactPromise = fetch('./data/fccm-artifact-bank.json?v=42')
+    .then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    })
+    .then((raw) => {
+      const built = buildArtifactSetsAndExams(raw);
+      state.fccmArtifactData = raw;
+      state.fccmArtifactSets = built.sets;
+      state.fccmArtifactQuestions = built.allNorm;
+      state.fccmArtifactExams = built.exams;
+      state.fccmArtifactLoading = false;
+      state.fccmArtifactError = '';
+      if (parseHash().route === 'fccm') renderFccm();
+    })
+    .catch((err) => {
+      state.fccmArtifactLoading = false;
+      state.fccmArtifactError = err.message || 'Load failed';
+      if (parseHash().route === 'fccm') renderFccm();
+    });
+  return state._fccmArtifactPromise;
+}
+
+function getAllFccmSets() {
+  const baseSets = [...FCCM_SETS, ...FCCM_PDF_100_SETS].map((s, idx) => ({
+    ...s,
+    group: s.id.startsWith('set-11') || s.id.startsWith('set-12') || s.id.startsWith('set-13') || s.id.startsWith('set-14') ? 'pdf' : 'core',
+    spineName: `Đề ${idx + 1}`,
+    spineColor: fccmClauseColor(idx),
+    questions: s.questions.map((q) => normalizeFccmQuestion(q, { setId: s.id, shortName: s.titleVi }))
+  }));
+  return [...baseSets, ...state.fccmArtifactSets];
+}
+
+function getSelectedOptionSet(answersMap, qId) {
+  const raw = answersMap[qId];
+  if (Array.isArray(raw)) return new Set(raw);
+  if (typeof raw === 'number') return new Set([raw]);
+  return new Set();
+}
+
+function sameFccmAnswerSet(selectedSet, ansList) {
+  return selectedSet.size === ansList.length && ansList.every((a) => selectedSet.has(a));
+}
+
+function gradeFccmQuestion(q, selectedSet) {
+  const ok = sameFccmAnswerSet(selectedSet, q.ansList);
+  state.fccmStudy.res[q.id] = ok ? 1 : 0;
+  saveFccmStudy();
+  return ok;
+}
+
+function getFccmBaseScopeQuestions() {
+  const allSets = getAllFccmSets();
+  const customNorm = state.fccmCustomQuestions.map((q, k) =>
+    normalizeFccmQuestion({ ...q, id: q.id || `ai-${k}` }, { setId: 'ai-custom', shortName: 'AI Custom' })
+  );
   if (state.fccmSetId === 'pdf-mock-100') {
-    return [...FCCM_PDF_100_SETS.flatMap((s) => s.questions)].sort((a, b) => (a.num || 0) - (b.num || 0));
+    const pdfSets = allSets.filter((s) => s.id.startsWith('set-11') || s.id.startsWith('set-12') || s.id.startsWith('set-13') || s.id.startsWith('set-14'));
+    return pdfSets.flatMap((s) => s.questions).sort((a, b) => (a.num || 0) - (b.num || 0));
   }
   if (state.fccmSetId === 'fcl-100') {
-    const all = [...ALL_FCCM_SETS.flatMap((s) => s.questions), ...state.fccmCustomQuestions];
-    return all.slice(0, 100);
+    const core = allSets.filter((s) => s.group !== 'artifact-clause' && s.group !== 'artifact-bank').flatMap((s) => s.questions);
+    return [...core, ...customNorm].slice(0, 100);
+  }
+  if (state.fccmSetId === 'art-bank-989') {
+    return state.fccmArtifactQuestions;
   }
   if (state.fccmSetId === 'all-bank') {
-    return [...ALL_FCCM_SETS.flatMap((s) => s.questions), ...state.fccmCustomQuestions];
+    return [...allSets.flatMap((s) => s.questions), ...customNorm];
   }
   if (state.fccmSetId === 'ai-custom') {
-    return state.fccmCustomQuestions;
+    return customNorm;
   }
-  return (ALL_FCCM_SETS.find((s) => s.id === state.fccmSetId) || ALL_FCCM_SETS[0]).questions;
+  if (state.fccmSetId.startsWith('art-ex-')) {
+    const exIdx = Number(state.fccmSetId.replace('art-ex-', ''));
+    return state.fccmArtifactExams[exIdx]?.questions || [];
+  }
+  const found = allSets.find((s) => s.id === state.fccmSetId);
+  return found ? found.questions : (allSets[0]?.questions || []);
+}
+
+function applyFccmFilters(baseList) {
+  let out = baseList.slice();
+  if (state.fccmFilters.topic) {
+    out = out.filter((q) => q.bookGroup === state.fccmFilters.topic);
+  }
+  if (state.fccmFilters.wrong) {
+    out = out.filter((q) => state.fccmStudy.res[q.id] === 0);
+  }
+  if (state.fccmFilters.mark) {
+    out = out.filter((q) => Boolean(state.fccmStudy.mark[q.id]));
+  }
+  if (state.fccmFilters.flag) {
+    out = out.filter((q) => Number(q.verifyK) > 0);
+  }
+  if (state.fccmShuffleSeed && state.fccmMode === 'practice') {
+    let seed = state.fccmShuffleSeed;
+    for (let i = out.length - 1; i > 0; i -= 1) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const j = seed % (i + 1);
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+  }
+  return out;
+}
+
+function getFccmActiveQuestions() {
+  const base = getFccmBaseScopeQuestions();
+  if (state.fccmMode === 'exam') return base;
+  return applyFccmFilters(base);
+}
+
+function highlightSafeHtml(rawText, query) {
+  const str = String(rawText ?? '');
+  const qq = query.trim();
+  if (qq.length < 2) return escapeHtml(str);
+  const escRe = qq.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(escRe, 'gi');
+  let last = 0;
+  let res = '';
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    if (m.index > last) res += escapeHtml(str.slice(last, m.index));
+    res += `<mark class="fccm-hl">${escapeHtml(m[0])}</mark>`;
+    last = re.lastIndex;
+    if (m[0].length === 0) break;
+  }
+  if (last < str.length) res += escapeHtml(str.slice(last));
+  return res;
+}
+
+function renderFccmStemHtml(q) {
+  if (q.qVi && q.qEn && q.qVi !== q.qEn) {
+    if (state.lang === 'vi') return escapeHtml(q.qVi);
+    if (state.lang === 'en') return escapeHtml(q.qEn);
+    return `<div>${escapeHtml(q.qVi)}</div><div style="margin-top:8px;color:var(--ink2);font-weight:500;font-size:14.5px">${escapeHtml(q.qEn)}</div>`;
+  }
+  return escapeHtml(q.qEn || q.qVi);
+}
+
+function renderFccmOptionsHtml(q, selectedSet, reveal, disabled) {
+  return q.opts
+    .map((opt, idx) => {
+      let cls = 'fccm-opt';
+      if (reveal) {
+        if (q.ansList.includes(idx)) cls += ' correct';
+        else if (selectedSet.has(idx)) cls += ' wrong';
+      } else if (selectedSet.has(idx)) {
+        cls += ' selected';
+      }
+      const letter = String.fromCharCode(65 + idx);
+      let txt = '';
+      if (opt.vi && opt.en && opt.vi !== opt.en) {
+        txt =
+          state.lang === 'vi'
+            ? escapeHtml(opt.vi)
+            : state.lang === 'en'
+            ? escapeHtml(opt.en)
+            : `<div>${escapeHtml(opt.vi)}</div><div style="color:var(--mute);font-size:13px;margin-top:2px">${escapeHtml(opt.en)}</div>`;
+      } else {
+        txt = escapeHtml(opt.en || opt.vi);
+      }
+      return `<button type="button" class="${cls}" data-fccm-opt="${idx}" ${disabled ? 'disabled' : ''}><span class="fccm-opt-badge">${letter}</span><div style="flex:1">${txt}</div></button>`;
+    })
+    .join('');
+}
+
+function renderFccmExplanationHtml(q, selectedSet) {
+  const letters = q.ansList.map((i) => String.fromCharCode(65 + i)).join(', ');
+  const hasAttempt = selectedSet && selectedSet.size > 0;
+  const ok = hasAttempt && sameFccmAnswerSet(selectedSet, q.ansList);
+  const verdictText = hasAttempt
+    ? ok
+      ? `✅ ${biText('Chính xác!', 'Correct!')}`
+      : `❌ ${biText(`Đáp án đúng: ${letters}`, `Correct Answer: ${letters}`)}`
+    : `📘 ${biText(`Đáp án: ${letters}`, `Answer: ${letters}`)}`;
+
+  const kVal = q.verifyK;
+  const kBadge =
+    kVal === 0 || kVal === 1 || kVal === 2
+      ? `<span class="fccm-kbadge k${kVal}">${escapeHtml(state.lang === 'en' ? FCCM_VERIFY_LABELS_EN[kVal] : FCCM_VERIFY_LABELS[kVal])}</span>`
+      : '';
+
+  let expBody = '';
+  if (q.expVi && q.expEn && q.expVi !== q.expEn) {
+    expBody =
+      state.lang === 'vi'
+        ? escapeHtml(q.expVi)
+        : state.lang === 'en'
+        ? escapeHtml(q.expEn)
+        : `<div>${escapeHtml(q.expVi)}</div><div style="margin-top:6px;color:var(--ink2)">${escapeHtml(q.expEn)}</div>`;
+  } else if (q.expVi || q.expEn) {
+    expBody = `<div style="white-space:pre-line">${escapeHtml(q.expVi || q.expEn)}</div>`;
+  }
+
+  const refBlock = q.ref
+    ? `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--rule);font-size:12.5px;color:var(--mute);white-space:pre-line">📚 ${biText('Nguồn đối chiếu:', 'Source Reference:')} ${escapeHtml(q.ref)}</div>`
+    : '';
+  const noInfo = !expBody && !q.ref ? `<div style="color:var(--mute);font-size:13px">${biText('Chưa có giải thích bổ sung.', 'No additional explanation.')}</div>` : '';
+
+  return `<div class="note-preview" style="margin-top:14px">
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:6px">
+      <strong>${verdictText} ${q.clause ? `<span style="font-weight:500;color:var(--mute)">(${escapeHtml(q.clause)})</span>` : ''}</strong>
+      ${kBadge}
+    </div>
+    ${expBody}${refBlock}${noInfo}
+  </div>`;
+}
+
+function renderFccmSearchResultsHtml(baseQuestions, query) {
+  const qq = query.trim().toLowerCase();
+  if (qq.length < 2) {
+    return {
+      countLabel: biText('Nhập ít nhất 2 ký tự để tra cứu nhanh trên toàn phạm vi đang chọn.', 'Enter at least 2 characters to search across the current scope.'),
+      html: ''
+    };
+  }
+  const hits = [];
+  for (const q of baseQuestions) {
+    const hay = `${q.qVi} ${q.qEn} ${q.opts.map((o) => `${o.vi} ${o.en}`).join(' ')} ${q.expVi} ${q.expEn} ${q.ref} ${q.clause}`.toLowerCase();
+    if (hay.includes(qq)) {
+      hits.push(q);
+      if (hits.length >= 80) break;
+    }
+  }
+  const countLabel = `${hits.length}${hits.length === 80 ? '+' : ''} ${biText('kết quả khớp từ khoá', 'matching questions')}`;
+  const html = hits
+    .map((q) => {
+      const stem = q.qVi && q.qEn && q.qVi !== q.qEn ? (state.lang === 'en' ? q.qEn : q.qVi) : (q.qEn || q.qVi);
+      const optsHtml = q.opts
+        .map((o, i) => {
+          const optTxt = o.vi && o.en && o.vi !== o.en ? (state.lang === 'en' ? o.en : o.vi) : (o.en || o.vi);
+          return `<li class="${q.ansList.includes(i) ? 'c' : ''}">${highlightSafeHtml(optTxt, query)}</li>`;
+        })
+        .join('');
+      return `<details class="fccm-details">
+        <summary><span style="color:var(--teal)">[${escapeHtml(q.setName || q.clause || 'FIDIC')} #${q.num || ''}]</span> ${highlightSafeHtml(stem, query)}</summary>
+        <ol type="A">${optsHtml}</ol>
+        ${renderFccmExplanationHtml(q, null)}
+      </details>`;
+    })
+    .join('');
+  return { countLabel, html };
 }
 
 function renderFccm() {
@@ -2364,16 +2764,25 @@ function renderFccm() {
     state.fccmTimerId = null;
   }
 
-  const sortedSets = [...ALL_FCCM_SETS].sort((a, b) => (a.level || 1) - (b.level || 1));
-  const currentSet = ALL_FCCM_SETS.find((s) => s.id === state.fccmSetId);
+  ensureFccmArtifactBank();
+
+  const allSets = getAllFccmSets();
+  const baseScope = getFccmBaseScopeQuestions();
+  const availableBooks = [...new Set(baseScope.map((q) => q.bookGroup).filter(Boolean))];
+  if (state.fccmFilters.topic && !availableBooks.includes(state.fccmFilters.topic)) {
+    state.fccmFilters.topic = '';
+  }
+
   const questions = getFccmActiveQuestions();
   const totalQ = questions.length;
   state.fccmIdx = Math.max(0, Math.min(Math.max(0, totalQ - 1), state.fccmIdx));
 
   const formatTimer = (sec) => {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
   };
 
   const resetAttempt = (setId = state.fccmSetId, mode = state.fccmMode) => {
@@ -2382,22 +2791,31 @@ function renderFccm() {
     state.fccmIdx = 0;
     state.fccmAnswers = {};
     state.fccmFlags = {};
+    state.fccmRevealed = {};
     state.fccmSubmitted = false;
-    const qs = getFccmActiveQuestions();
-    state.fccmSecondsLeft = (setId === 'fcl-100' || setId === 'pdf-mock-100') ? 250 * 60 : Math.max(10, Math.round(qs.length * 2.5)) * 60;
+    state.fccmExamConfirmOpen = false;
+    state.fccmQuiz = null;
+    state.fccmShuffleSeed = 0;
+    const base = getFccmBaseScopeQuestions();
+    const secs = setId === 'fcl-100' || setId === 'pdf-mock-100' ? 250 * 60 : Math.max(10, Math.round(base.length * 2.5)) * 60;
+    state.fccmSecondsLeft = secs;
+    state.fccmQSecondsLeft = 150;
+    state.fccmExamStartTs = Date.now();
     renderFccm();
   };
 
   const submitAttempt = () => {
     if (state.fccmSubmitted || !totalQ) return;
     state.fccmSubmitted = true;
+    state.fccmExamConfirmOpen = false;
     if (state.fccmTimerId) {
       clearInterval(state.fccmTimerId);
       state.fccmTimerId = null;
     }
     let correct = 0;
     questions.forEach((q) => {
-      if (state.fccmAnswers[q.id] === q.ans) correct += 1;
+      const sel = getSelectedOptionSet(state.fccmAnswers, q.id);
+      if (gradeFccmQuestion(q, sel)) correct += 1;
     });
     const pct = Math.round((correct / totalQ) * 100);
     const entry = {
@@ -2411,234 +2829,719 @@ function renderFccm() {
     };
     state.fccmHistory = [entry, ...state.fccmHistory].slice(0, 15);
     localStorage.setItem('fidic_fccm_history', JSON.stringify(state.fccmHistory));
+
+    if (state.fccmSetId.startsWith('art-ex-')) {
+      const exKey = state.fccmSetId.replace('art-ex-', '');
+      const prev = state.fccmExamSeriesRes[exKey] || {};
+      const usedSec = Math.min(Math.round(totalQ * 150), Math.max(1, Math.round((Date.now() - (state.fccmExamStartTs || Date.now())) / 1000)));
+      state.fccmExamSeriesRes[exKey] = {
+        last: { ok: correct, n: totalQ, pct, usedSec },
+        best: Math.max(prev.best || 0, correct),
+        tries: (prev.tries || 0) + 1
+      };
+      saveFccmExamSeriesRes();
+    }
     renderFccm();
   };
 
-  const q = questions[state.fccmIdx];
-  const answeredCount = questions.filter((it) => state.fccmAnswers[it.id] !== undefined).length;
-  const correctCount = questions.filter((it) => state.fccmAnswers[it.id] === it.ans).length;
-  const showExplain = q && (state.fccmSubmitted || (state.fccmMode === 'practice' && state.fccmAnswers[q.id] !== undefined));
+  // Scope stats across baseScope
+  const doneInScope = baseScope.filter((it) => it.id in state.fccmStudy.res);
+  const okInScope = doneInScope.filter((it) => state.fccmStudy.res[it.id] === 1).length;
+  const wrongInScopeCount = doneInScope.filter((it) => state.fccmStudy.res[it.id] === 0).length;
+  const markInScopeCount = baseScope.filter((it) => state.fccmStudy.mark[it.id]).length;
+  const flagInScopeCount = baseScope.filter((it) => Number(it.verifyK) > 0).length;
+  const accuracyPct = doneInScope.length ? `${Math.round((okInScope * 100) / doneInScope.length)}%` : '–';
 
+  const coreSets = allSets.filter((s) => s.group === 'core' || s.group === 'pdf').sort((a, b) => (a.level || 1) - (b.level || 1));
+  const artClauseSets = allSets.filter((s) => s.group === 'artifact-clause');
+  const artBankSets = allSets.filter((s) => s.group === 'artifact-bank');
+  const currentSet = allSets.find((s) => s.id === state.fccmSetId);
+  const bankTotal = allSets.reduce((a, b) => a + b.questions.length, 0) + state.fccmCustomQuestions.length;
   const setName = (s) => (state.lang === 'en' ? s.titleEn : s.titleVi);
-  const bankTotal = ALL_FCCM_SETS.reduce((a, b) => a + b.questions.length, 0) + state.fccmCustomQuestions.length;
+
   const setOptions = [
-    ...sortedSets.map(
+    `<optgroup label="${escapeHtml(biText('🌟 Bộ đề 100–500 câu & Tổng hợp', '🌟 Full Papers & Large Banks'))}">`,
+    `<option value="all-bank" ${state.fccmSetId === 'all-bank' ? 'selected' : ''}>📚 ${escapeHtml(biText(`Toàn bộ ngân hàng (${bankTotal} câu)`, `Complete Bank (${bankTotal} Qs)`))}</option>`,
+    `<option value="pdf-mock-100" ${state.fccmSetId === 'pdf-mock-100' ? 'selected' : ''}>📋 ${escapeHtml(biText('Bộ đề Mock PDF Đầy đủ (100 câu · Q1–Q100 · 250p)', 'Mock Exam PDF Paper (100 Qs · Q1–Q100 · 250m)'))}</option>`,
+    `<option value="fcl-100" ${state.fccmSetId === 'fcl-100' ? 'selected' : ''}>🏆 ${escapeHtml(biText('Đề Thi Thử Chuẩn FCL (100 câu · 250p)', 'Official FCL Simulation (100 Qs · 250m)'))}</option>`,
+    ...(state.fccmArtifactQuestions.length
+      ? [`<option value="art-bank-989" ${state.fccmSetId === 'art-bank-989' ? 'selected' : ''}>📦 ${escapeHtml(biText(`Ngân hàng Artifact (${state.fccmArtifactQuestions.length} câu · 23 bộ)`, `Artifact Full Bank (${state.fccmArtifactQuestions.length} Qs)`))}</option>`]
+      : []),
+    ...artBankSets.map(
+      (s) => `<option value="${s.id}" ${state.fccmSetId === s.id ? 'selected' : ''}>⭐⭐⭐ · ${escapeHtml(setName(s))} (${s.questions.length})</option>`
+    ),
+    `</optgroup>`,
+    `<optgroup label="${escapeHtml(biText('📘 Bộ đề Tình huống & Bẫy số (Song ngữ)', '📘 Bilingual Scenario & Trap Sets'))}">`,
+    ...coreSets.map(
       (s) => `<option value="${s.id}" ${state.fccmSetId === s.id ? 'selected' : ''}>${escapeHtml(s.levelBadge || '⭐')} · ${escapeHtml(setName(s))} (${s.questions.length})</option>`
     ),
-    `<option value="pdf-mock-100" ${state.fccmSetId === 'pdf-mock-100' ? 'selected' : ''}>📋 ${state.lang === 'en' ? 'Mock Exam PDF Paper (100 Qs · Q1–Q100 · 250m)' : 'Bộ đề Mock PDF Đầy đủ (100 câu · Q1–Q100 · 250 phút)'}</option>`,
-    `<option value="fcl-100" ${state.fccmSetId === 'fcl-100' ? 'selected' : ''}>🏆 ${state.lang === 'en' ? 'Official FCL Simulation (100 Qs · 250m)' : 'Đề Thi Thử Chuẩn FCL (100 câu · 250 phút)'}</option>`,
-    `<option value="all-bank" ${state.fccmSetId === 'all-bank' ? 'selected' : ''}>📚 ${state.lang === 'en' ? `Full Bank (${bankTotal} Qs)` : `Toàn bộ ngân hàng (${bankTotal} câu)`}</option>`,
+    `</optgroup>`,
+    ...(artClauseSets.length
+      ? [
+          `<optgroup label="${escapeHtml(biText('📚 Ôn theo Điều khoản GP, Đấu thầu & Clause 1–21 (Artifact)', '📚 Clause-by-Clause GP, Procurement & Cl. 1–21'))}">`,
+          ...artClauseSets.map(
+            (s) => `<option value="${s.id}" ${state.fccmSetId === s.id ? 'selected' : ''}>${escapeHtml(s.spineName)} — ${escapeHtml(setName(s))} (${s.questions.length})</option>`
+          ),
+          `</optgroup>`
+        ]
+      : []),
+    ...(state.fccmArtifactExams.length
+      ? [
+          `<optgroup label="${escapeHtml(biText('🎲 10 Đề Trộn Ngẫu nhiên 100 Câu (Seed 2026)', '🎲 10 Deterministic Shuffled 100-Q Exams'))}">`,
+          ...state.fccmArtifactExams.map(
+            (ex) => `<option value="${ex.id}" ${state.fccmSetId === ex.id ? 'selected' : ''}>🎲 ${escapeHtml(state.lang === 'en' ? ex.titleEn : ex.titleVi)}</option>`
+          ),
+          `</optgroup>`
+        ]
+      : []),
     ...(state.fccmCustomQuestions.length
-      ? [`<option value="ai-custom" ${state.fccmSetId === 'ai-custom' ? 'selected' : ''}>✨ ${state.lang === 'en' ? `AI Custom (${state.fccmCustomQuestions.length} Qs)` : `Câu hỏi AI (${state.fccmCustomQuestions.length} câu)`}</option>`]
+      ? [
+          `<optgroup label="✨ AI Custom"><option value="ai-custom" ${state.fccmSetId === 'ai-custom' ? 'selected' : ''}>✨ ${escapeHtml(biText(`Câu hỏi AI (${state.fccmCustomQuestions.length} câu)`, `AI Custom (${state.fccmCustomQuestions.length} Qs)`))}</option></optgroup>`
+        ]
       : [])
   ].join('');
+
+  const shelfSpinesHtml = state.fccmShelfOpen
+    ? `<div class="fccm-shelf-wrap">
+        <div class="fccm-shelf" role="listbox" aria-label="Kệ sách bộ đề FCCM">
+          <button type="button" class="fccm-spine${state.fccmSetId === 'all-bank' ? ' on' : ''}" data-fccm-set="all-bank" style="background:#3a3631;height:124px" title="Tất cả (${bankTotal} câu)">
+            <small>${bankTotal}</small><span>Tất cả</span><i class="fccm-bar" style="width:${bankTotal ? Math.round((Object.keys(state.fccmStudy.res).length * 100) / bankTotal) : 0}%"></i>
+          </button>
+          ${allSets
+            .map((s) => {
+              const d = s.questions.filter((it) => it.id in state.fccmStudy.res).length;
+              const h = s.questions.length >= 100 ? 124 : 112;
+              return `<button type="button" class="fccm-spine${state.fccmSetId === s.id ? ' on' : ''}" data-fccm-set="${s.id}" style="background:${s.spineColor || '#2d4f7c'};height:${h}px" title="${escapeHtml(setName(s))} — ${s.questions.length} câu">
+                <small>${s.questions.length}</small><span>${escapeHtml(s.spineName || s.titleEn)}</span><i class="fccm-bar" style="width:${s.questions.length ? (d * 100) / s.questions.length : 0}%"></i>
+              </button>`;
+            })
+            .join('')}
+        </div>
+        <div class="fccm-shelfbase"></div>
+      </div>`
+    : '';
+
+  const filterBarHtml =
+    state.fccmMode !== 'exam'
+      ? `<div class="fccm-toolbar">
+          <button type="button" class="fccm-chip ${state.fccmShelfOpen ? 'on' : ''}" id="fccmShelfToggle">📚 ${biText(`Kệ ${allSets.length} bộ`, `${allSets.length}-Book Shelf`)}</button>
+          ${
+            availableBooks.length > 1
+              ? `<select id="fccmTopicSelect" class="fccm-select" style="padding:4px 8px;font-size:12px" aria-label="Lọc theo bộ sách">
+                  <option value="">${biText('Tất cả bộ sách', 'All FIDIC Books')} (${baseScope.length})</option>
+                  ${availableBooks.map((b) => `<option value="${escapeHtml(b)}" ${state.fccmFilters.topic === b ? 'selected' : ''}>${escapeHtml(b)}</option>`).join('')}
+                </select>`
+              : ''
+          }
+          <button type="button" class="fccm-chip ${state.fccmFilters.wrong ? 'warn-on' : ''}" data-fccm-filter="wrong">✗ ${biText('Câu đã sai', 'Wrong')} (${wrongInScopeCount})</button>
+          <button type="button" class="fccm-chip ${state.fccmFilters.mark ? 'on' : ''}" data-fccm-filter="mark">★ ${biText('Đã đánh dấu', 'Starred')} (${markInScopeCount})</button>
+          <button type="button" class="fccm-chip ${state.fccmFilters.flag ? 'on' : ''}" data-fccm-filter="flag">⚠ ${biText('Cần đối chiếu', 'Verify Key')} (${flagInScopeCount})</button>
+          ${state.fccmMode === 'practice' ? `<button type="button" class="fccm-chip ${state.fccmShuffleSeed ? 'on' : ''}" id="fccmShuffleBtn">🔀 ${state.fccmShuffleSeed ? biText('Đang trộn', 'Shuffled') : biText('Trộn câu', 'Shuffle')}</button>` : ''}
+        </div>`
+      : '';
+
+  let bodyHtml = '';
+  const q = questions[state.fccmIdx];
+
+  if (state.fccmArtifactLoading && !state.fccmArtifactData) {
+    bodyHtml = `<div class="card-box">⏳ ${biText('Đang tải ngân hàng 989 câu hỏi FIDIC/FCCM...', 'Loading 989 Artifact questions...')}</div>`;
+  } else if (state.fccmMode === 'search') {
+    const resObj = renderFccmSearchResultsHtml(questions, state.fccmSearchQuery);
+    bodyHtml = `<div class="fccm-card">
+      <input type="search" class="fccm-search-input" id="fccmSearchInp" placeholder="${escapeHtml(biText('Tìm theo từ khoá (VD: 14.8, Notice to Correct, DAAB, Engineer, Time-bar)...', 'Search keywords across stems, options, explanations, references...'))}" value="${escapeHtml(state.fccmSearchQuery)}" aria-label="Tìm câu hỏi" />
+      <div id="fccmSearchCount" style="font-size:12.5px;color:var(--mute);margin-top:8px">${escapeHtml(resObj.countLabel)}</div>
+      <div id="fccmSearchResults" style="margin-top:10px">${resObj.html}</div>
+    </div>`;
+  } else if (state.fccmMode === 'quiz') {
+    bodyHtml = renderFccmQuizHtml(questions);
+  } else if (state.fccmMode === 'exam' && state.fccmExamSeriesOpen) {
+    bodyHtml = renderFccmExamSeriesLauncherHtml();
+  } else if (totalQ === 0) {
+    bodyHtml = `<div class="card-box">${biText('Không có câu hỏi nào khớp bộ lọc hiện tại.', 'No questions match the current filters.')}</div>`;
+  } else {
+    bodyHtml = renderFccmStudyOrExamHtml(questions, q, formatTimer);
+  }
 
   $view.innerHTML = `
     <div class="wrap wrap-wide" id="fccmRoom">
       <div class="fccm-hero">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px">
-          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;min-width:0;flex:1">
-            <strong style="font-size:15px;white-space:nowrap">🏆 FCCM Room</strong>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;flex:1">
+            <strong style="font-size:15px;white-space:nowrap">🏆 FCCM</strong>
             <select id="fccmSetSelect" class="fccm-select" aria-label="Chọn bộ đề FCCM">${setOptions}</select>
-            ${currentSet?.levelBadge ? `<span class="tl-pill" title="${escapeHtml(biText(currentSet.levelVi || '', currentSet.levelEn || ''))}">${escapeHtml(currentSet.levelBadge)} ${escapeHtml(state.lang === 'en' ? currentSet.levelEn || '' : currentSet.levelVi || '')}</span>` : ''}
-            <span style="font-size:12px;color:var(--mute);white-space:nowrap">Open-Book · Pass ≥ ${FCCM_META.passMarkPct}%</span>
+            ${currentSet?.levelBadge ? `<span class="tl-pill">${escapeHtml(currentSet.levelBadge)}</span>` : ''}
           </div>
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
-            <button type="button" class="act-btn ${state.fccmMode === 'practice' ? 'saved' : ''}" data-fccm-mode="practice">📖 ${state.lang === 'en' ? 'Practice' : 'Luyện tập'}</button>
-            <button type="button" class="act-btn ${state.fccmMode === 'exam' ? 'saved' : ''}" data-fccm-mode="exam">⏱ ${state.lang === 'en' ? 'Timed Sim' : 'Thi bấm giờ'}</button>
-            <button type="button" class="act-btn" id="fccmGenAiBtn">✨ ${state.lang === 'en' ? '+AI Qs' : '+Câu hỏi AI'}</button>
+            <button type="button" class="act-btn ${state.fccmMode === 'practice' ? 'saved' : ''}" data-fccm-mode="practice">📖 ${biText('Ôn tập', 'Study')}</button>
+            <button type="button" class="act-btn ${state.fccmMode === 'quiz' ? 'saved' : ''}" data-fccm-mode="quiz">🎯 ${biText('Kiểm tra', 'Quiz')}</button>
+            <button type="button" class="act-btn ${state.fccmMode === 'exam' ? 'saved' : ''}" data-fccm-mode="exam">⏱ ${biText('Thi thử', 'Timed Exam')}</button>
+            <button type="button" class="act-btn ${state.fccmMode === 'search' ? 'saved' : ''}" data-fccm-mode="search">🔍 ${biText('Tra cứu', 'Search')}</button>
+            <button type="button" class="act-btn" id="fccmGenAiBtn" title="Gemini AI">✨ +AI</button>
           </div>
         </div>
-      </div>
-
-      ${
-        totalQ === 0
-          ? `<div class="card-box">${biText('Chưa có câu hỏi nào trong bộ đề này.', 'No questions in this set yet.')}</div>`
-          : `
-        <div class="fccm-layout">
-          <aside class="fccm-sidebar">
-            ${
-              state.fccmMode === 'exam' && !state.fccmSubmitted
-                ? `<div class="fccm-timer ${state.fccmSecondsLeft < 180 ? 'warn' : ''}" id="fccmTimer">⏱ ${formatTimer(state.fccmSecondsLeft)}</div>`
-                : `<div class="fccm-timer" style="font-size:15px">${answeredCount}/${totalQ} ${biText('đã trả lời', 'answered')}</div>`
-            }
-            <div style="display:flex;gap:6px;margin-bottom:8px">
-              <button type="button" class="act-btn saved" style="flex:1;justify-content:center" id="fccmSubmitBtn" ${state.fccmSubmitted ? 'disabled' : ''}>✅ ${biText('Nộp bài & Chấm', 'Submit & Grade')}</button>
-              <button type="button" class="act-btn" id="fccmResetBtn" title="${biText('Làm lại đề này', 'Restart')}">↻</button>
-            </div>
-            ${
-              state.fccmSubmitted
-                ? (() => {
-                    const pct = Math.round((correctCount / totalQ) * 100);
-                    const pass = pct >= FCCM_META.passMarkPct;
-                    return `<div style="padding:10px;border-radius:9px;margin:8px 0;background:${pass ? 'rgba(34,197,94,0.14)' : 'var(--red-soft)'};border:1px solid ${pass ? '#22c55e' : 'var(--red)'};font-size:13px">
-                      <strong>${pass ? '🎉 ĐẠT CHUẨN FCCM' : '📘 CHƯA ĐẠT (Cần ≥ 60%)'}: ${correctCount}/${totalQ} (${pct}%)</strong>
-                    </div>`;
-                  })()
-                : ''
-            }
-            <div style="font-size:12px;color:var(--mute);font-weight:600;margin-top:6px">${biText('Bảng câu hỏi', 'Question Navigator')}</div>
-            <div class="fccm-qgrid">
-              ${questions
-                .map((it, i) => {
-                  const chosen = state.fccmAnswers[it.id];
-                  const cls = [
-                    'fccm-qnum',
-                    i === state.fccmIdx ? 'active' : '',
-                    state.fccmFlags[it.id] ? 'flagged' : '',
-                    state.fccmSubmitted || (state.fccmMode === 'practice' && chosen !== undefined)
-                      ? chosen === undefined
-                        ? ''
-                        : chosen === it.ans
-                        ? 'correct'
-                        : 'wrong'
-                      : chosen !== undefined
-                      ? 'answered'
-                      : ''
-                  ]
-                    .filter(Boolean)
-                    .join(' ');
-                  return `<button type="button" class="${cls}" data-fccm-jump="${i}">${i + 1}</button>`;
-                })
-                .join('')}
-            </div>
-            ${
-              state.fccmHistory.length
-                ? `<div style="margin-top:14px;border-top:1px solid var(--rule);padding-top:10px">
-                    <div style="font-size:12px;color:var(--mute);font-weight:600;margin-bottom:6px">📊 ${biText('Lịch sử thi thử (cục bộ)', 'Local Attempt History')}</div>
-                    ${state.fccmHistory
-                      .slice(0, 4)
-                      .map(
-                        (h) => `<div style="font-size:11.5px;color:var(--ink2);margin-bottom:4px;display:flex;justify-content:space-between"><span>${h.passed ? '✅' : '❌'} ${h.correct}/${h.total} (${h.pct}%)</span><span style="color:var(--mute)">${escapeHtml(h.mode)}</span></div>`
-                      )
-                      .join('')}
-                  </div>`
-                : ''
-            }
-          </aside>
-
-          <section class="fccm-card">
-            <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--rule)">
-              <div style="display:flex;align-items:center;gap:8px">
-                <span class="lib-page-badge">${biText('Câu', 'Question')} ${state.fccmIdx + 1} / ${totalQ}</span>
-                <span class="tl-pill">${escapeHtml(q.clause)}</span>
-              </div>
-              <div style="display:flex;gap:6px">
-                <button type="button" class="act-btn ${state.fccmFlags[q.id] ? 'has-note' : ''}" id="fccmFlagBtn">⚑ ${state.fccmFlags[q.id] ? biText('Đã gắn cờ', 'Flagged') : biText('Gắn cờ xem lại', 'Flag')}</button>
-                <button type="button" class="act-btn" id="fccmPrevBtn" ${state.fccmIdx <= 0 ? 'disabled' : ''}>◀</button>
-                <button type="button" class="act-btn" id="fccmNextBtn" ${state.fccmIdx >= totalQ - 1 ? 'disabled' : ''}>▶</button>
-              </div>
-            </div>
-
-            <div style="font-size:16px;font-weight:600;line-height:1.65;margin-bottom:16px">
-              ${
-                state.lang === 'vi'
-                  ? escapeHtml(q.qVi)
-                  : state.lang === 'en'
-                  ? escapeHtml(q.qEn)
-                  : `<div>${escapeHtml(q.qVi)}</div><div style="margin-top:8px;color:var(--ink2);font-weight:500;font-size:14.5px">${escapeHtml(q.qEn)}</div>`
-              }
-            </div>
-
-            <div style="display:flex;flex-direction:column;gap:10px">
-              ${q.opts
-                .map((opt, idx) => {
-                  const chosen = state.fccmAnswers[q.id];
-                  const reveal = showExplain;
-                  let cls = 'fccm-opt';
-                  if (reveal) {
-                    if (idx === q.ans) cls += ' correct';
-                    else if (chosen === idx) cls += ' wrong';
-                  } else if (chosen === idx) {
-                    cls += ' selected';
-                  }
-                  const letter = String.fromCharCode(65 + idx);
-                  const txt =
-                    state.lang === 'vi'
-                      ? escapeHtml(opt.vi)
-                      : state.lang === 'en'
-                      ? escapeHtml(opt.en)
-                      : `<div>${escapeHtml(opt.vi)}</div><div style="color:var(--mute);font-size:13px;margin-top:2px">${escapeHtml(opt.en)}</div>`;
-                  return `<button type="button" class="${cls}" data-fccm-opt="${idx}" ${state.fccmSubmitted ? 'disabled' : ''}><strong style="color:var(--teal);min-width:22px">${letter}.</strong><div style="flex:1">${txt}</div></button>`;
-                })
-                .join('')}
-            </div>
-
-            ${
-              showExplain
-                ? `<div class="note-preview" style="margin-top:16px">
-                    <div style="font-weight:700;margin-bottom:4px">${state.fccmAnswers[q.id] === q.ans ? `✅ ${biText('Chính xác!', 'Correct!')}` : `❌ ${biText(`Đáp án đúng: ${String.fromCharCode(65 + q.ans)}`, `Correct Answer: ${String.fromCharCode(65 + q.ans)}`)}`} (${escapeHtml(q.clause)})</div>
-                    ${
-                      state.lang === 'vi'
-                        ? escapeHtml(q.expVi)
-                        : state.lang === 'en'
-                        ? escapeHtml(q.expEn)
-                        : `<div>${escapeHtml(q.expVi)}</div><div style="margin-top:6px;color:var(--ink2)">${escapeHtml(q.expEn)}</div>`
-                    }
-                  </div>`
-                : ''
-            }
-
-            <div style="display:flex;justify-content:space-between;margin-top:18px;padding-top:12px;border-top:1px solid var(--rule)">
-              <button type="button" class="act-btn" id="fccmPrevBtn2" ${state.fccmIdx <= 0 ? 'disabled' : ''}>◀ ${biText('Câu trước', 'Prev Question')}</button>
-              <button type="button" class="act-btn saved" id="fccmNextBtn2" ${state.fccmIdx >= totalQ - 1 ? 'disabled' : ''}>${biText('Câu tiếp theo', 'Next Question')} ▶</button>
-            </div>
-          </section>
+        <div class="fccm-stats-strip">
+          <span class="fccm-stat-pill"><b>${baseScope.length}</b> ${biText('câu phạm vi', 'in scope')}</span>
+          <span class="fccm-stat-pill"><b>${doneInScope.length}</b> ${biText('đã làm', 'done')}</span>
+          <span class="fccm-stat-pill"><b>${accuracyPct}</b> ${biText('tỷ lệ đúng', 'accuracy')}</span>
+          <span class="fccm-stat-pill"><b>${bankTotal}</b> ${biText('tổng ngân hàng', 'total bank')}</span>
+          ${state.fccmArtifactError ? `<span class="fccm-stat-pill" style="color:var(--red)">⚠ ${escapeHtml(state.fccmArtifactError)}</span>` : ''}
         </div>
-      `
-      }
+        ${filterBarHtml}
+        ${shelfSpinesHtml}
+      </div>
+      ${bodyHtml}
+      <div class="fccm-footnote">${biText('Tích hợp ngân hàng câu hỏi song ngữ (222 câu) + bộ đề Artifact FCCM (989 câu / 23 bộ · 10 Đề Trộn Chuẩn). Tiến độ làm bài, đánh dấu ★ và câu sai được lưu cục bộ trên trình duyệt.', 'Includes 222 bilingual MCQs + 989 Artifact questions (23 topic/mock sets + 10 Deterministic Shuffled Exams). Progress, stars, and wrong queue persist locally in your browser.')}</div>
     </div>
   `;
 
-  if (state.fccmMode === 'exam' && !state.fccmSubmitted && totalQ > 0) {
+  if (state.fccmMode === 'exam' && !state.fccmSubmitted && !state.fccmExamSeriesOpen && totalQ > 0) {
     state.fccmTimerId = setInterval(() => {
       state.fccmSecondsLeft = Math.max(0, state.fccmSecondsLeft - 1);
+      state.fccmQSecondsLeft = Math.max(0, state.fccmQSecondsLeft - 1);
       const $tm = document.getElementById('fccmTimer');
       if ($tm) {
         $tm.textContent = `⏱ ${formatTimer(state.fccmSecondsLeft)}`;
-        $tm.classList.toggle('warn', state.fccmSecondsLeft < 180);
+        $tm.classList.toggle('warn', state.fccmSecondsLeft < 600);
       }
-      if (state.fccmSecondsLeft <= 0) submitAttempt();
+      const $qtm = document.getElementById('fccmQTimer');
+      const $qbar = document.getElementById('fccmQBar');
+      const $qpacer = document.getElementById('fccmQPacer');
+      if ($qtm) $qtm.textContent = formatTimer(state.fccmQSecondsLeft);
+      if ($qbar) $qbar.style.width = `${Math.max(0, (state.fccmQSecondsLeft / 150) * 100)}%`;
+      if ($qpacer) $qpacer.classList.toggle('warn', state.fccmQSecondsLeft < 30);
+
+      if (state.fccmSecondsLeft <= 0) {
+        submitAttempt();
+        return;
+      }
+      if (state.fccmQSecondsLeft <= 0 && state.fccmExamAutoAdvance && !state.fccmExamConfirmOpen) {
+        if (state.fccmIdx < totalQ - 1) {
+          state.fccmIdx += 1;
+          state.fccmQSecondsLeft = 150;
+          renderFccm();
+        } else {
+          state.fccmQSecondsLeft = 150;
+        }
+      }
     }, 1000);
   }
 
-  document.getElementById('fccmSetSelect')?.addEventListener('change', (e) => {
-    resetAttempt(e.target.value, state.fccmMode);
+  bindFccmEvents({ questions, baseScope, totalQ, resetAttempt, submitAttempt });
+}
+
+function renderFccmStudyOrExamHtml(questions, q, formatTimer) {
+  const totalQ = questions.length;
+  const answeredCount = questions.filter((it) => getSelectedOptionSet(state.fccmAnswers, it.id).size > 0).length;
+  const correctCount = questions.filter((it) => sameFccmAnswerSet(getSelectedOptionSet(state.fccmAnswers, it.id), it.ansList)).length;
+  const selSet = q ? getSelectedOptionSet(state.fccmAnswers, q.id) : new Set();
+  const isExam = state.fccmMode === 'exam';
+  const showExplain = q && (state.fccmSubmitted || (!isExam && Boolean(state.fccmRevealed[q.id])));
+  const isMulti = q && q.ansList.length > 1;
+
+  if (isExam && state.fccmSubmitted) {
+    const pct = Math.round((correctCount / totalQ) * 100);
+    const pass = pct >= FCCM_META.passMarkPct;
+    return `<div class="fccm-card">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px">
+        <div>
+          <div style="font-size:12.5px;color:var(--mute)">${biText('Kết quả Thi thử FCCM', 'FCCM Timed Exam Result')}</div>
+          <div style="font-size:40px;font-weight:800;color:${pass ? '#22c55e' : 'var(--red)'};line-height:1.1">${correctCount}/${totalQ} <span style="font-size:22px">(${pct}%)</span></div>
+          <div style="font-size:14px;font-weight:700;margin-top:4px">${pass ? '🎉 ĐẠT CHUẨN FCCM (≥ 60%)' : '📘 CHƯA ĐẠT NGƯỠNG (Cần ≥ 60%)'}</div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <button type="button" class="act-btn saved" id="fccmResetBtn">↻ ${biText('Thi lại đề này', 'Retake')}</button>
+          <button type="button" class="act-btn" id="fccmOpenSeriesBtn">🎲 ${biText('Chọn 10 Đề Trộn', '10 Mixed Exams')}</button>
+          <label class="fccm-chip ${state.fccmExamOnlyWrong ? 'on' : ''}" style="cursor:pointer">
+            <input type="checkbox" id="fccmOnlyWrongChk" ${state.fccmExamOnlyWrong ? 'checked' : ''} style="accent-color:var(--teal)" /> ${biText('Chỉ hiện câu sai', 'Wrong only')}
+          </label>
+        </div>
+      </div>
+      <div class="fccm-qgrid" style="grid-template-columns:repeat(auto-fill,minmax(36px,1fr));max-height:180px;margin-top:14px">
+        ${questions
+          .map((it, i) => {
+            const g = sameFccmAnswerSet(getSelectedOptionSet(state.fccmAnswers, it.id), it.ansList);
+            return `<button type="button" class="fccm-qnum ${g ? 'correct' : 'wrong'}" data-fccm-rev-jump="${i}">${i + 1}</button>`;
+          })
+          .join('')}
+      </div>
+      <div style="margin-top:14px">
+        ${questions
+          .map((it, i) => {
+            const s = getSelectedOptionSet(state.fccmAnswers, it.id);
+            const g = sameFccmAnswerSet(s, it.ansList);
+            if (state.fccmExamOnlyWrong && g) return '';
+            const stem = it.qVi && it.qEn && it.qVi !== it.qEn ? (state.lang === 'en' ? it.qEn : it.qVi) : (it.qEn || it.qVi);
+            return `<details id="fccmRev-${i}" class="fccm-details" ${g ? '' : 'open'}>
+              <summary>${g ? '✓' : '✗'} ${biText('Câu', 'Q')}${i + 1}${s.size ? '' : ` (${biText('bỏ trống', 'unanswered')})`}: ${escapeHtml(stem.slice(0, 120))}${stem.length > 120 ? '…' : ''}</summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">${renderFccmOptionsHtml(it, s, true, true)}</div>
+              ${renderFccmExplanationHtml(it, s)}
+            </details>`;
+          })
+          .join('')}
+      </div>
+    </div>`;
+  }
+
+  return `<div class="fccm-layout">
+    <aside class="fccm-sidebar">
+      ${
+        isExam
+          ? `<div class="fccm-timer ${state.fccmSecondsLeft < 600 ? 'warn' : ''}" id="fccmTimer">⏱ ${formatTimer(state.fccmSecondsLeft)}</div>
+             <div class="fccm-pacer ${state.fccmQSecondsLeft < 30 ? 'warn' : ''}" id="fccmQPacer">
+               <div class="fccm-pacer-row"><span>${biText('Nhịp câu này (2,5p)', 'Question Pacer (2.5m)')}</span><b id="fccmQTimer">${formatTimer(state.fccmQSecondsLeft)}</b></div>
+               <div class="fccm-pacer-bar"><i id="fccmQBar" style="width:${Math.max(0, (state.fccmQSecondsLeft / 150) * 100)}%"></i></div>
+               <label style="display:flex;gap:6px;align-items:center;font-size:11.5px;color:var(--mute);margin-top:6px;cursor:pointer">
+                 <input type="checkbox" id="fccmAutoAdvChk" ${state.fccmExamAutoAdvance ? 'checked' : ''} style="accent-color:var(--teal)" /> ${biText('Tự chuyển câu khi hết 2,5p', 'Auto-next at 2.5m')}
+               </label>
+             </div>`
+          : `<div class="fccm-timer" style="font-size:15px">${answeredCount}/${totalQ} ${biText('đã chọn', 'selected')}</div>`
+      }
+      <div style="display:flex;gap:6px;margin-bottom:8px">
+        ${isExam ? `<button type="button" class="act-btn saved" style="flex:1;justify-content:center" id="fccmAskSubmitBtn">✅ ${biText('Nộp bài & Chấm', 'Submit Exam')}</button>` : ''}
+        <button type="button" class="act-btn" style="${isExam ? '' : 'flex:1;justify-content:center'}" id="fccmResetBtn" title="${biText('Làm lại từ đầu', 'Restart')}">↻ ${isExam ? '' : biText('Làm lại', 'Restart')}</button>
+        ${isExam ? `<button type="button" class="act-btn" id="fccmOpenSeriesBtn" title="${biText('Chọn 10 Đề Trộn Artifact', '10 Mixed Exams')}">🎲</button>` : ''}
+      </div>
+      <div style="font-size:12px;color:var(--mute);font-weight:600;margin-top:6px">${biText('Bảng câu hỏi', 'Question Navigator')} (${answeredCount}/${totalQ})</div>
+      <div class="fccm-qgrid">
+        ${questions
+          .map((it, i) => {
+            const s = getSelectedOptionSet(state.fccmAnswers, it.id);
+            const revealed = !isExam && Boolean(state.fccmRevealed[it.id]);
+            const cls = [
+              'fccm-qnum',
+              i === state.fccmIdx ? 'active' : '',
+              state.fccmFlags[it.id] ? 'flagged' : '',
+              revealed ? (s.size ? (sameFccmAnswerSet(s, it.ansList) ? 'correct' : 'wrong') : '') : s.size ? 'answered' : ''
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return `<button type="button" class="${cls}" data-fccm-jump="${i}">${i + 1}</button>`;
+          })
+          .join('')}
+      </div>
+      ${
+        state.fccmHistory.length
+          ? `<div style="margin-top:12px;border-top:1px solid var(--rule);padding-top:8px">
+              <div style="font-size:11.5px;color:var(--mute);font-weight:600;margin-bottom:4px">📊 ${biText('Lịch sử gần nhất', 'Recent Attempts')}</div>
+              ${state.fccmHistory
+                .slice(0, 3)
+                .map((h) => `<div style="font-size:11.5px;color:var(--ink2);display:flex;justify-content:space-between;margin-bottom:2px"><span>${h.passed ? '✅' : '❌'} ${h.correct}/${h.total} (${h.pct}%)</span><span style="color:var(--mute)">${escapeHtml(h.mode)}</span></div>`)
+                .join('')}
+            </div>`
+          : ''
+      }
+    </aside>
+
+    <section class="fccm-card">
+      <div class="fccm-prog"><i style="width:${((state.fccmIdx + 1) * 100) / totalQ}%"></i></div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--rule)">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
+          <span class="lib-page-badge">${biText('Câu', 'Q')} ${state.fccmIdx + 1} / ${totalQ}</span>
+          ${q.setName ? `<span class="tl-pill">${escapeHtml(q.setName)}${q.num ? ` #${q.num}` : ''}</span>` : ''}
+          ${q.clause ? `<span class="tl-pill">${escapeHtml(q.clause)}</span>` : ''}
+          ${isMulti ? `<span class="fccm-multi-pill">🔘 ${biText(`Chọn ${q.ansList.length} đáp án`, `Select ${q.ansList.length}`)}</span>` : ''}
+        </div>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="act-btn ${state.fccmStudy.mark[q.id] ? 'has-note' : ''}" id="fccmStarBtn" title="${biText('Đánh dấu lưu câu này (b)', 'Star question (b)')}">${state.fccmStudy.mark[q.id] ? '★' : '☆'}</button>
+          <button type="button" class="act-btn ${state.fccmFlags[q.id] ? 'has-note' : ''}" id="fccmFlagBtn">⚑</button>
+          <button type="button" class="act-btn" id="fccmPrevBtn" ${state.fccmIdx <= 0 ? 'disabled' : ''}>◀</button>
+          <button type="button" class="act-btn" id="fccmNextBtn" ${state.fccmIdx >= totalQ - 1 ? 'disabled' : ''}>▶</button>
+        </div>
+      </div>
+
+      <div style="font-size:16px;font-weight:600;line-height:1.65;margin-bottom:16px">${renderFccmStemHtml(q)}</div>
+      <div style="display:flex;flex-direction:column;gap:10px">${renderFccmOptionsHtml(q, selSet, showExplain, isExam ? false : showExplain)}</div>
+
+      ${
+        showExplain
+          ? renderFccmExplanationHtml(q, selSet)
+          : `<div style="font-size:12px;color:var(--mute);margin-top:10px">${biText(
+              isExam
+                ? 'Chọn đáp án rồi chuyển câu. Phím tắt: 1–5 chọn, ← → chuyển câu, b đánh dấu ★.'
+                : isMulti
+                ? 'Chọn đủ các đáp án rồi bấm Kiểm tra (Enter), hoặc bấm Xem đáp án. Phím tắt: 1–5 chọn, ← → chuyển câu.'
+                : 'Chọn 1 đáp án để chấm ngay, hoặc bấm Xem đáp án. Phím tắt: 1–5 chọn, ← → chuyển câu, b đánh dấu ★.',
+              isExam ? 'Select option(s) then move next. Keys: 1–5 pick, ← → navigate, b star.' : 'Pick options, Enter to check, 1–5 keys, ← → navigate, b star.'
+            )}</div>`
+      }
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-top:16px;padding-top:12px;border-top:1px solid var(--rule)">
+        <button type="button" class="act-btn" id="fccmPrevBtn2" ${state.fccmIdx <= 0 ? 'disabled' : ''}>◀ ${biText('Câu trước', 'Prev')}</button>
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          ${!isExam && !showExplain ? `<button type="button" class="act-btn saved" id="fccmCheckBtn" ${selSet.size ? '' : 'disabled'}>✅ ${biText('Kiểm tra', 'Check')}</button><button type="button" class="act-btn" id="fccmRevealBtn">👁 ${biText('Xem đáp án', 'Reveal')}</button>` : ''}
+          <button type="button" class="act-btn saved" id="fccmNextBtn2" ${state.fccmIdx >= totalQ - 1 ? 'disabled' : ''}>${biText('Câu tiếp', 'Next')} ▶</button>
+        </div>
+      </div>
+    </section>
+  </div>
+  ${
+    state.fccmExamConfirmOpen
+      ? `<div class="fccm-modal-backdrop">
+          <div class="fccm-modal-box">
+            <h3 style="margin:0 0 8px">${biText('Xác nhận nộp bài?', 'Submit Timed Exam?')}</h3>
+            <p style="margin:0 0 14px;font-size:14px;color:var(--ink2)">${biText(`Bạn đã trả lời ${answeredCount}/${totalQ} câu${answeredCount < totalQ ? `, còn ${totalQ - answeredCount} câu bỏ trống` : ''}. Sau khi nộp sẽ chấm điểm ngay.`, `Answered ${answeredCount}/${totalQ} questions.`)}</p>
+            <div style="display:flex;justify-content:flex-end;gap:8px">
+              <button type="button" class="act-btn" id="fccmConfirmCancel">${biText('Làm tiếp', 'Continue')}</button>
+              <button type="button" class="act-btn saved" id="fccmConfirmSubmit">✅ ${biText('Nộp bài & Chấm', 'Submit & Grade')}</button>
+            </div>
+          </div>
+        </div>`
+      : ''
+  }`;
+}
+
+function renderFccmQuizHtml(filteredQuestions) {
+  const qz = state.fccmQuiz;
+  if (!qz) {
+    const counts = [10, 20, 30, 50, 100].filter((n) => n <= filteredQuestions.length || n === 10);
+    return `<div class="fccm-card" style="max-width:640px">
+      <h3 style="margin:0 0 6px">🎯 ${biText('Tạo bài Kiểm tra Ngẫu nhiên', 'Quick Custom Quiz')}</h3>
+      <p style="margin:0 0 14px;font-size:13.5px;color:var(--mute)">${biText(`Lấy ngẫu nhiên từ ${filteredQuestions.length} câu trong phạm vi & bộ lọc đang chọn. Ngưỡng đạt FCCM ≥ 60%.`, `Random sample from ${filteredQuestions.length} filtered questions. FCCM pass mark ≥ 60%.`)}</p>
+      <div style="display:grid;gap:12px">
+        <label style="display:grid;gap:5px;font-size:13.5px;font-weight:600">${biText('Số lượng câu hỏi', 'Number of questions')}
+          <select id="fccmQuizCount" class="fccm-select">${counts.map((n) => `<option value="${Math.min(n, filteredQuestions.length)}" ${n === 20 ? 'selected' : ''}>${Math.min(n, filteredQuestions.length)} ${biText('câu', 'Qs')}</option>`).join('')}</select>
+        </label>
+        <label style="display:grid;gap:5px;font-size:13.5px;font-weight:600">${biText('Hiển thị đáp án', 'Feedback timing')}
+          <select id="fccmQuizFb" class="fccm-select">
+            <option value="1">${biText('Ngay sau mỗi câu', 'Instant after each question')}</option>
+            <option value="0">${biText('Chỉ hiện khi nộp bài', 'Upon submission')}</option>
+          </select>
+        </label>
+        <div><button type="button" class="act-btn saved" id="fccmQuizStartBtn" ${filteredQuestions.length ? '' : 'disabled'}>▶ ${biText('Bắt đầu làm bài', 'Start Quiz')}</button></div>
+      </div>
+    </div>`;
+  }
+
+  if (qz.done) {
+    const n = qz.items.length;
+    const ok = qz.items.filter((it, i) => sameFccmAnswerSet(getSelectedOptionSet(qz.ans, i), it.ansList)).length;
+    const pct = Math.round((ok * 100) / n);
+    const mins = Math.max(1, Math.round((Date.now() - qz.t0) / 60000));
+    return `<div class="fccm-card">
+      <div style="font-size:12.5px;color:var(--mute)">${biText('Kết quả Kiểm tra nhanh', 'Quiz Result')}</div>
+      <div style="font-size:44px;font-weight:800;color:${pct >= 60 ? '#22c55e' : 'var(--red)'};line-height:1.1">${ok}/${n} <span style="font-size:22px">(${pct}%)</span></div>
+      <p style="font-size:14.5px;margin:6px 0 14px">${pct >= 60 ? '🎉 Đạt ngưỡng ≥ 60%' : '📘 Chưa đạt ngưỡng 60%'} · ${mins} ${biText('phút', 'min')}</p>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px">
+        <button type="button" class="act-btn saved" id="fccmQuizAgainBtn">↻ ${biText('Làm bài mới', 'New Quiz')}</button>
+        ${ok < n ? `<button type="button" class="act-btn" id="fccmQuizRedoWrongBtn">🔁 ${biText('Làm lại các câu sai', 'Redo Wrong Only')}</button>` : ''}
+      </div>
+      ${qz.items
+        .map((it, i) => {
+          const s = getSelectedOptionSet(qz.ans, i);
+          const g = sameFccmAnswerSet(s, it.ansList);
+          const stem = it.qVi && it.qEn && it.qVi !== it.qEn ? (state.lang === 'en' ? it.qEn : it.qVi) : (it.qEn || it.qVi);
+          return `<details class="fccm-details" ${g ? '' : 'open'}>
+            <summary>${g ? '✓' : '✗'} ${biText('Câu', 'Q')} ${i + 1}: ${escapeHtml(stem.slice(0, 115))}${stem.length > 115 ? '…' : ''}</summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">${renderFccmOptionsHtml(it, s, true, true)}</div>
+            ${renderFccmExplanationHtml(it, s)}
+          </details>`;
+        })
+        .join('')}
+    </div>`;
+  }
+
+  const i = qz.i;
+  const q = qz.items[i];
+  const sel = getSelectedOptionSet(qz.ans, i);
+  const locked = Boolean(qz.fb && qz.locked[i]);
+  return `<div class="fccm-card">
+    <div class="fccm-prog"><i style="width:${((i + 1) * 100) / qz.items.length}%"></i></div>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        <span class="lib-page-badge">${biText('Câu', 'Q')} ${i + 1} / ${qz.items.length}</span>
+        ${q.setName ? `<span class="tl-pill">${escapeHtml(q.setName)}</span>` : ''}
+        ${q.ansList.length > 1 ? `<span class="fccm-multi-pill">🔘 ${biText(`Chọn ${q.ansList.length} đáp án`, `Select ${q.ansList.length}`)}</span>` : ''}
+      </div>
+      <button type="button" class="act-btn ${state.fccmStudy.mark[q.id] ? 'has-note' : ''}" id="fccmQuizStarBtn">${state.fccmStudy.mark[q.id] ? '★' : '☆'}</button>
+    </div>
+    <div style="font-size:16px;font-weight:600;line-height:1.65;margin-bottom:14px">${renderFccmStemHtml(q)}</div>
+    <div style="display:flex;flex-direction:column;gap:10px">${renderFccmOptionsHtml(q, sel, locked, locked)}</div>
+    ${locked ? renderFccmExplanationHtml(q, sel) : ''}
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-top:16px;padding-top:12px;border-top:1px solid var(--rule)">
+      <button type="button" class="act-btn" id="fccmQuizPrevBtn" ${i <= 0 ? 'disabled' : ''}>◀ ${biText('Trước', 'Prev')}</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${qz.fb && !locked ? `<button type="button" class="act-btn saved" id="fccmCheckBtn" ${sel.size ? '' : 'disabled'}>✅ ${biText('Kiểm tra', 'Check')}</button>` : ''}
+        ${i < qz.items.length - 1 ? `<button type="button" class="act-btn saved" id="fccmQuizNextBtn">${biText('Câu tiếp', 'Next')} ▶</button>` : ''}
+        <button type="button" class="act-btn" id="fccmQuizSubmitBtn">🏁 ${biText('Nộp bài', 'Submit')}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderFccmExamSeriesLauncherHtml() {
+  const exams = state.fccmArtifactExams;
+  return `<div class="fccm-card">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">
+      <div>
+        <h3 style="margin:0">🎲 ${biText('10 Đề Trộn Chuẩn FCCM (989 câu Artifact · Seed 2026)', '10 Shuffled Mock Exams (Artifact Bank · Seed 2026)')}</h3>
+        <p style="margin:4px 0 0;font-size:13px;color:var(--mute)">${biText('Trộn đều đủ các chủ đề GP, Đấu thầu và Clause 1–21. Mỗi câu 2,5 phút (đề 100 câu = 250 phút), đạt từ 60%.', 'Balanced across GP, Procurement & Clause 1–21. 2.5m per question (250m for 100 Qs), pass ≥ 60%.')}</p>
+      </div>
+      <button type="button" class="act-btn" id="fccmCloseSeriesBtn">✕ ${biText('Quay lại phòng thi', 'Back to Exam')}</button>
+    </div>
+    <div class="fccm-shelf" style="margin-bottom:4px">
+      ${exams
+        .map((ex, k) => {
+          const r = state.fccmExamSeriesRes[k];
+          const bestW = r ? Math.round((r.best * 100) / ex.questions.length) : 0;
+          return `<button type="button" class="fccm-spine${state.fccmSetId === ex.id ? ' on' : ''}" data-fccm-launch-ex="${k}" style="background:${ex.color};height:${ex.questions.length === 100 ? 124 : 112}px">
+            <small>${ex.questions.length}</small><span>Đề ${k + 1}</span><i class="fccm-bar" style="width:${bestW}%"></i>
+          </button>`;
+        })
+        .join('')}
+    </div>
+    <div class="fccm-shelfbase"></div>
+    <div class="fccm-exam-grid">
+      ${exams
+        .map((ex, k) => {
+          const r = state.fccmExamSeriesRes[k];
+          const mins = String(ex.questions.length * 2.5).replace('.', ',');
+          return `<button type="button" class="fccm-exam-card${state.fccmSetId === ex.id ? ' active' : ''}" data-fccm-launch-ex="${k}">
+            <h4>Đề ${k + 1}</h4>
+            <p>${ex.questions.length} ${biText('câu', 'Qs')} · ${mins} ${biText('phút', 'min')}</p>
+            ${r ? `<p class="sc">${biText('Gần nhất', 'Last')}: ${r.last.ok}/${r.last.n} (${r.last.pct}%) · Best: ${r.best}</p><p>${biText('Đã làm', 'Tries')}: ${r.tries}</p>` : `<p>${biText('Chưa làm', 'Not attempted')}</p>`}
+          </button>`;
+        })
+        .join('')}
+    </div>
+  </div>`;
+}
+
+function bindFccmEvents({ questions, totalQ, resetAttempt, submitAttempt }) {
+  const q = questions[state.fccmIdx];
+
+  document.getElementById('fccmSetSelect')?.addEventListener('change', (e) => resetAttempt(e.target.value, state.fccmMode));
+  document.getElementById('fccmShelfToggle')?.addEventListener('click', () => {
+    state.fccmShelfOpen = !state.fccmShelfOpen;
+    renderFccm();
   });
   $view.querySelectorAll('[data-fccm-set]').forEach((b) => {
     b.addEventListener('click', () => resetAttempt(b.dataset.fccmSet, state.fccmMode));
   });
   $view.querySelectorAll('[data-fccm-mode]').forEach((b) => {
-    b.addEventListener('click', () => resetAttempt(state.fccmSetId, b.dataset.fccmMode));
+    b.addEventListener('click', () => {
+      state.fccmExamSeriesOpen = false;
+      resetAttempt(state.fccmSetId, b.dataset.fccmMode);
+    });
   });
+
+  document.getElementById('fccmTopicSelect')?.addEventListener('change', (e) => {
+    state.fccmFilters.topic = e.target.value;
+    state.fccmIdx = 0;
+    state.fccmQuiz = null;
+    renderFccm();
+  });
+  $view.querySelectorAll('[data-fccm-filter]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const k = b.dataset.fccmFilter;
+      state.fccmFilters[k] = !state.fccmFilters[k];
+      state.fccmIdx = 0;
+      state.fccmQuiz = null;
+      renderFccm();
+    });
+  });
+  document.getElementById('fccmShuffleBtn')?.addEventListener('click', () => {
+    state.fccmShuffleSeed = state.fccmShuffleSeed ? 0 : (Date.now() >>> 0) || 1;
+    state.fccmIdx = 0;
+    renderFccm();
+  });
+
+  // Search input live filtering without destroying input focus / IME
+  document.getElementById('fccmSearchInp')?.addEventListener('input', (e) => {
+    state.fccmSearchQuery = e.target.value;
+    const res = renderFccmSearchResultsHtml(questions, state.fccmSearchQuery);
+    const $cnt = document.getElementById('fccmSearchCount');
+    const $out = document.getElementById('fccmSearchResults');
+    if ($cnt) $cnt.textContent = res.countLabel;
+    if ($out) $out.innerHTML = res.html;
+  });
+
+  // Study / Exam question controls
   $view.querySelectorAll('[data-fccm-jump]').forEach((b) => {
     b.addEventListener('click', () => {
       state.fccmIdx = Number(b.dataset.fccmJump);
+      state.fccmQSecondsLeft = 150;
       renderFccm();
     });
   });
+  $view.querySelectorAll('[data-fccm-rev-jump]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const el = document.getElementById(`fccmRev-${b.dataset.fccmRevJump}`);
+      if (el) {
+        el.open = true;
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  });
+
   $view.querySelectorAll('[data-fccm-opt]').forEach((b) => {
     b.addEventListener('click', () => {
-      if (state.fccmSubmitted || !q) return;
-      state.fccmAnswers[q.id] = Number(b.dataset.fccmOpt);
+      const optIdx = Number(b.dataset.fccmOpt);
+      if (state.fccmMode === 'quiz' && state.fccmQuiz && !state.fccmQuiz.done) {
+        const qz = state.fccmQuiz;
+        const currQ = qz.items[qz.i];
+        if (qz.fb && qz.locked[qz.i]) return;
+        const s = getSelectedOptionSet(qz.ans, qz.i);
+        if (currQ.ansList.length > 1) {
+          if (s.has(optIdx)) s.delete(optIdx);
+          else s.add(optIdx);
+        } else {
+          s.clear();
+          s.add(optIdx);
+        }
+        qz.ans[qz.i] = [...s];
+        renderFccm();
+        return;
+      }
+      if (!q || state.fccmSubmitted) return;
+      if (state.fccmMode !== 'exam' && state.fccmRevealed[q.id]) return;
+
+      const s = getSelectedOptionSet(state.fccmAnswers, q.id);
+      if (q.ansList.length > 1) {
+        if (s.has(optIdx)) s.delete(optIdx);
+        else s.add(optIdx);
+        state.fccmAnswers[q.id] = [...s];
+      } else {
+        s.clear();
+        s.add(optIdx);
+        state.fccmAnswers[q.id] = [...s];
+        if (state.fccmMode === 'practice') {
+          state.fccmRevealed[q.id] = true;
+          gradeFccmQuestion(q, s);
+        }
+      }
       renderFccm();
     });
   });
+
+  document.getElementById('fccmCheckBtn')?.addEventListener('click', () => {
+    if (state.fccmMode === 'quiz' && state.fccmQuiz && !state.fccmQuiz.done) {
+      const qz = state.fccmQuiz;
+      const currQ = qz.items[qz.i];
+      qz.locked[qz.i] = true;
+      gradeFccmQuestion(currQ, getSelectedOptionSet(qz.ans, qz.i));
+      renderFccm();
+      return;
+    }
+    if (!q) return;
+    const s = getSelectedOptionSet(state.fccmAnswers, q.id);
+    if (!s.size) return;
+    state.fccmRevealed[q.id] = true;
+    gradeFccmQuestion(q, s);
+    renderFccm();
+  });
+
+  document.getElementById('fccmRevealBtn')?.addEventListener('click', () => {
+    if (!q) return;
+    state.fccmRevealed[q.id] = true;
+    renderFccm();
+  });
+
+  document.getElementById('fccmStarBtn')?.addEventListener('click', () => {
+    if (!q) return;
+    if (state.fccmStudy.mark[q.id]) delete state.fccmStudy.mark[q.id];
+    else state.fccmStudy.mark[q.id] = true;
+    saveFccmStudy();
+    renderFccm();
+  });
+
   document.getElementById('fccmFlagBtn')?.addEventListener('click', () => {
     if (!q) return;
     state.fccmFlags[q.id] = !state.fccmFlags[q.id];
     renderFccm();
   });
+
   const goQ = (d) => {
     state.fccmIdx = Math.max(0, Math.min(totalQ - 1, state.fccmIdx + d));
+    state.fccmQSecondsLeft = 150;
     renderFccm();
   };
   document.getElementById('fccmPrevBtn')?.addEventListener('click', () => goQ(-1));
   document.getElementById('fccmPrevBtn2')?.addEventListener('click', () => goQ(-1));
   document.getElementById('fccmNextBtn')?.addEventListener('click', () => goQ(1));
   document.getElementById('fccmNextBtn2')?.addEventListener('click', () => goQ(1));
-  document.getElementById('fccmSubmitBtn')?.addEventListener('click', submitAttempt);
   document.getElementById('fccmResetBtn')?.addEventListener('click', () => resetAttempt(state.fccmSetId, state.fccmMode));
+
+  // Timed Exam controls
+  document.getElementById('fccmAutoAdvChk')?.addEventListener('change', (e) => {
+    state.fccmExamAutoAdvance = e.target.checked;
+  });
+  document.getElementById('fccmOnlyWrongChk')?.addEventListener('change', (e) => {
+    state.fccmExamOnlyWrong = e.target.checked;
+    renderFccm();
+  });
+  document.getElementById('fccmAskSubmitBtn')?.addEventListener('click', () => {
+    state.fccmExamConfirmOpen = true;
+    renderFccm();
+  });
+  document.getElementById('fccmConfirmCancel')?.addEventListener('click', () => {
+    state.fccmExamConfirmOpen = false;
+    renderFccm();
+  });
+  document.getElementById('fccmConfirmSubmit')?.addEventListener('click', submitAttempt);
+  document.getElementById('fccmOpenSeriesBtn')?.addEventListener('click', () => {
+    state.fccmExamSeriesOpen = true;
+    renderFccm();
+  });
+  document.getElementById('fccmCloseSeriesBtn')?.addEventListener('click', () => {
+    state.fccmExamSeriesOpen = false;
+    renderFccm();
+  });
+  $view.querySelectorAll('[data-fccm-launch-ex]').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.fccmExamSeriesOpen = false;
+      resetAttempt(`art-ex-${b.dataset.fccmLaunchEx}`, 'exam');
+    });
+  });
+
+  // Quiz mode controls
+  document.getElementById('fccmQuizStartBtn')?.addEventListener('click', () => {
+    const n = Number(document.getElementById('fccmQuizCount')?.value || 20);
+    const fb = document.getElementById('fccmQuizFb')?.value === '1';
+    const pool = questions.slice();
+    for (let i = pool.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    state.fccmQuiz = { items: pool.slice(0, n), i: 0, ans: {}, locked: {}, fb, done: false, t0: Date.now() };
+    renderFccm();
+  });
+  document.getElementById('fccmQuizPrevBtn')?.addEventListener('click', () => {
+    if (!state.fccmQuiz) return;
+    state.fccmQuiz.i = Math.max(0, state.fccmQuiz.i - 1);
+    renderFccm();
+  });
+  document.getElementById('fccmQuizNextBtn')?.addEventListener('click', () => {
+    if (!state.fccmQuiz) return;
+    state.fccmQuiz.i = Math.min(state.fccmQuiz.items.length - 1, state.fccmQuiz.i + 1);
+    renderFccm();
+  });
+  document.getElementById('fccmQuizStarBtn')?.addEventListener('click', () => {
+    const currQ = state.fccmQuiz?.items?.[state.fccmQuiz.i];
+    if (!currQ) return;
+    if (state.fccmStudy.mark[currQ.id]) delete state.fccmStudy.mark[currQ.id];
+    else state.fccmStudy.mark[currQ.id] = true;
+    saveFccmStudy();
+    renderFccm();
+  });
+  document.getElementById('fccmQuizSubmitBtn')?.addEventListener('click', () => {
+    const qz = state.fccmQuiz;
+    if (!qz) return;
+    qz.items.forEach((it, i) => gradeFccmQuestion(it, getSelectedOptionSet(qz.ans, i)));
+    qz.done = true;
+    renderFccm();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  document.getElementById('fccmQuizAgainBtn')?.addEventListener('click', () => {
+    state.fccmQuiz = null;
+    renderFccm();
+  });
+  document.getElementById('fccmQuizRedoWrongBtn')?.addEventListener('click', () => {
+    const qz = state.fccmQuiz;
+    if (!qz) return;
+    const wrongItems = qz.items.filter((it, i) => !sameFccmAnswerSet(getSelectedOptionSet(qz.ans, i), it.ansList));
+    state.fccmQuiz = { items: wrongItems, i: 0, ans: {}, locked: {}, fb: qz.fb, done: false, t0: Date.now() };
+    renderFccm();
+  });
 
   document.getElementById('fccmGenAiBtn')?.addEventListener('click', async () => {
     if (!state.geminiKey) {
@@ -3716,7 +4619,10 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    if (document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+    if (state.fccmExamConfirmOpen) {
+      state.fccmExamConfirmOpen = false;
+      renderFccm();
+    } else if (document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
       document.activeElement.blur();
     } else {
       closeModal();
@@ -3743,13 +4649,31 @@ document.addEventListener('keydown', (e) => {
   }
 
   const route = parseHash().route;
+  if (route === 'fccm' && !state.fccmExamConfirmOpen) {
+    if (/^[1-5]$/.test(e.key)) {
+      const optBtn = $view.querySelector(`.fccm-opt[data-fccm-opt="${Number(e.key) - 1}"]`);
+      if (optBtn && !optBtn.disabled) {
+        e.preventDefault();
+        optBtn.click();
+        return;
+      }
+    } else if (e.key === 'Enter' && !['BUTTON', 'A'].includes(tag)) {
+      const chk = document.getElementById('fccmCheckBtn');
+      const actBtn = (chk && !chk.disabled ? chk : null) || document.getElementById('fccmNextBtn2') || document.getElementById('fccmQuizNextBtn');
+      if (actBtn && !actBtn.disabled) {
+        e.preventDefault();
+        actBtn.click();
+        return;
+      }
+    }
+  }
   if (combo === state.shortcuts.prevPage) {
     if (route === 'library') {
       e.preventDefault();
       document.getElementById('libPrevBtn')?.click();
     } else if (route === 'fccm') {
       e.preventDefault();
-      document.getElementById('fccmPrevBtn')?.click();
+      (document.getElementById('fccmPrevBtn') || document.getElementById('fccmQuizPrevBtn'))?.click();
     }
   } else if (combo === state.shortcuts.nextPage) {
     if (route === 'library') {
@@ -3757,21 +4681,26 @@ document.addEventListener('keydown', (e) => {
       document.getElementById('libNextBtn')?.click();
     } else if (route === 'fccm') {
       e.preventDefault();
-      document.getElementById('fccmNextBtn')?.click();
+      (document.getElementById('fccmNextBtn') || document.getElementById('fccmQuizNextBtn'))?.click();
     }
   } else if (combo === state.shortcuts.toggleToc && route === 'library') {
     e.preventDefault();
     document.getElementById('libDesktopTocBtn')?.click();
   } else if (combo === state.shortcuts.focusSearch) {
-    const inp = document.getElementById('libSearchInp') || document.getElementById('searchInput');
+    const inp = document.getElementById('libSearchInp') || document.getElementById('fccmSearchInp') || document.getElementById('searchInput');
     if (inp) {
       e.preventDefault();
       inp.focus();
       inp.select?.();
     }
-  } else if (combo === state.shortcuts.bookmarkPage && route === 'library') {
-    e.preventDefault();
-    document.getElementById('libBookmarkBtn')?.click();
+  } else if (combo === state.shortcuts.bookmarkPage) {
+    if (route === 'library') {
+      e.preventDefault();
+      document.getElementById('libBookmarkBtn')?.click();
+    } else if (route === 'fccm') {
+      e.preventDefault();
+      (document.getElementById('fccmStarBtn') || document.getElementById('fccmQuizStarBtn'))?.click();
+    }
   } else if (combo === state.shortcuts.highlightSel && route === 'library') {
     e.preventDefault();
     document.getElementById('libHighlightBtn')?.click();

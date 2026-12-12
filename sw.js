@@ -1,4 +1,4 @@
-const CACHE_NAME = 'learn-fidic-v41';
+const CACHE_NAME = 'learn-fidic-v42';
 const ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const ASSETS = [
   './data/fidic-data.js',
   './data/fccm-exams.js',
   './data/fccm-full-100.js',
+  './data/fccm-artifact-bank.json',
   './data/clauses-extended.js',
   './data/red17-part1.js',
   './data/red17-part2.js',
