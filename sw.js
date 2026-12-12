@@ -1,10 +1,15 @@
-const CACHE_NAME = 'learn-fidic-v42';
+const CACHE_NAME = 'learn-fidic-v43';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './guide-study.js',
   './security.js',
+  './data/guide/glossary.js',
+  './data/guide/notes.json',
+  './data/guide/s99.json',
+  './data/guide/s17.json',
   './data/fidic-data.js',
   './data/fccm-exams.js',
   './data/fccm-full-100.js',

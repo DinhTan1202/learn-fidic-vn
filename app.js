@@ -54,6 +54,7 @@ import {
 } from './data/extra-data.js';
 import { FCCM_META, FCCM_SETS } from './data/fccm-exams.js';
 import { FCCM_PDF_100_SETS } from './data/fccm-full-100.js';
+import { mountGuideStudy, hideGuidePopups } from './guide-study.js';
 
 const ALL_FCCM_SETS = [...FCCM_SETS, ...FCCM_PDF_100_SETS];
 
@@ -271,6 +272,7 @@ function applyHeaderI18n() {
 function parseHash() {
   const raw = (location.hash || '#').slice(1);
   if (!raw) return { route: 'home' };
+  if (raw === 'study') return { route: 'study' };
   if (['learn', 'models', 'project', 'library', 'fccm', 'saved'].includes(raw)) {
     return { route: raw };
   }
@@ -562,6 +564,10 @@ function renderHome() {
           <a href="#red-17-20-2" class="act-btn">20.2 ${biText('Khiếu nại (Claims)', 'Claims for Payment/EOT')}</a>
           <a href="#red-17-21-4" class="act-btn">21.4 ${biText('Tranh chấp DAAB', 'DAAB Decision')}</a>
         </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;padding-top:12px;border-top:1px dashed var(--rule)">
+          <a href="#fccm" class="act-btn saved">🏆 ${biText('Phòng Thi Thử FCCM (1.211 câu · 37 bộ)', 'FCCM Mock Exam Room (1,211 Qs)')}</a>
+          <a href="#study" class="act-btn">📖 ${biText('Ôn tập Contract Guide 1999 & 2017 + 88 Mốc thời gian & Excel Notes', 'Contract Guide 1999/2017 Study Suite')}</a>
+        </div>
       </div>
     </section>
   `;
@@ -807,6 +813,7 @@ function renderLearn() {
         <button type="button" class="learn-tab ${state.learnTab === 'ref' ? 'active' : ''}" data-ltab="ref">📖 ${biText('Tra cứu & EOT', 'Reference & EOT')}</button>
         <button type="button" class="learn-tab ${state.learnTab === 'books' ? 'active' : ''}" data-ltab="books">📚 ${biText('Sách Chuyên khảo', '3 Reference Books')}</button>
         <button type="button" class="learn-tab ${state.learnTab === 'quiz' ? 'active' : ''}" data-ltab="quiz">🎓 ${biText('Trắc nghiệm (Quiz)', 'Quiz')}</button>
+        <button type="button" class="learn-tab ${state.learnTab === 'guide' ? 'active' : ''}" data-ltab="guide">📖 ${biText('Ôn tập Guide 99/17 & Notes', 'Contract Guide Suite')}</button>
       </div>
       <div class="section-grid" data-lgroup="tools">
         ${LEARN_ITEMS.map(
@@ -1174,6 +1181,7 @@ function renderLearn() {
         </div>
         <div class="section-grid" id="bookChapGrid"></div>
       </div>
+      <div id="learnGuideHost" data-lgroup="guide"></div>
     </div>
   `;
 
@@ -1190,6 +1198,10 @@ function renderLearn() {
     let curTab = 'tools';
     Array.from(wrapEl.children).forEach((el) => {
       if (el.tagName === 'H1' || el.id === 'learnTabs') return;
+      if (el.id === 'learnGuideHost') {
+        el.dataset.lgroup = 'guide';
+        return;
+      }
       if (el.tagName === 'H2') {
         const prefix = (el.textContent || '').trim().match(/^(\d+\.)/)?.[1];
         if (prefix && tabMap[prefix]) curTab = tabMap[prefix];
@@ -1203,6 +1215,11 @@ function renderLearn() {
     $view.querySelectorAll('[data-lgroup]').forEach((el) => {
       el.style.display = el.dataset.lgroup === tab ? '' : 'none';
     });
+    if (tab === 'guide') {
+      mountGuideStudy(document.getElementById('learnGuideHost'), getGuideStudyDeps());
+    } else {
+      hideGuidePopups();
+    }
   };
   $view.querySelectorAll('#learnTabs .learn-tab').forEach((btn) => {
     btn.addEventListener('click', () => applyLearnTab(btn.dataset.ltab));
@@ -1860,7 +1877,7 @@ async function renderLibrary() {
     return;
   }
 
-  const fileUrl = state.libBook === 'godwin' ? './data/books/godwin.json?v=42' : './data/books/seppala.json?v=42';
+  const fileUrl = state.libBook === 'godwin' ? './data/books/godwin.json?v=43' : './data/books/seppala.json?v=43';
   let bookData = state.bookCache[state.libBook];
   if (!bookData) {
     try {
@@ -2507,11 +2524,27 @@ function buildArtifactSetsAndExams(raw) {
   return { sets, allNorm, exams };
 }
 
+function getGuideStudyDeps() {
+  return {
+    escapeHtml,
+    biText,
+    askGemini,
+    getGeminiKey: () => state.geminiKey,
+    openAiSettings: () => {
+      state.aiOpen = true;
+      state.aiSettingsOpen = true;
+      renderAiDrawer();
+    },
+    showToast,
+    assetVersion: '43'
+  };
+}
+
 function ensureFccmArtifactBank() {
   if (state.fccmArtifactData) return Promise.resolve();
   if (state._fccmArtifactPromise) return state._fccmArtifactPromise;
   state.fccmArtifactLoading = true;
-  state._fccmArtifactPromise = fetch('./data/fccm-artifact-bank.json?v=42')
+  state._fccmArtifactPromise = fetch('./data/fccm-artifact-bank.json?v=43')
     .then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
@@ -2922,7 +2955,7 @@ function renderFccm() {
     : '';
 
   const filterBarHtml =
-    state.fccmMode !== 'exam'
+    state.fccmMode !== 'exam' && state.fccmMode !== 'guide'
       ? `<div class="fccm-toolbar">
           <button type="button" class="fccm-chip ${state.fccmShelfOpen ? 'on' : ''}" id="fccmShelfToggle">📚 ${biText(`Kệ ${allSets.length} bộ`, `${allSets.length}-Book Shelf`)}</button>
           ${
@@ -2943,7 +2976,9 @@ function renderFccm() {
   let bodyHtml = '';
   const q = questions[state.fccmIdx];
 
-  if (state.fccmArtifactLoading && !state.fccmArtifactData) {
+  if (state.fccmMode === 'guide') {
+    bodyHtml = `<div id="fccmGuideHost"></div>`;
+  } else if (state.fccmArtifactLoading && !state.fccmArtifactData) {
     bodyHtml = `<div class="card-box">⏳ ${biText('Đang tải ngân hàng 989 câu hỏi FIDIC/FCCM...', 'Loading 989 Artifact questions...')}</div>`;
   } else if (state.fccmMode === 'search') {
     const resObj = renderFccmSearchResultsHtml(questions, state.fccmSearchQuery);
@@ -2976,18 +3011,19 @@ function renderFccm() {
             <button type="button" class="act-btn ${state.fccmMode === 'quiz' ? 'saved' : ''}" data-fccm-mode="quiz">🎯 ${biText('Kiểm tra', 'Quiz')}</button>
             <button type="button" class="act-btn ${state.fccmMode === 'exam' ? 'saved' : ''}" data-fccm-mode="exam">⏱ ${biText('Thi thử', 'Timed Exam')}</button>
             <button type="button" class="act-btn ${state.fccmMode === 'search' ? 'saved' : ''}" data-fccm-mode="search">🔍 ${biText('Tra cứu', 'Search')}</button>
+            <button type="button" class="act-btn ${state.fccmMode === 'guide' ? 'saved' : ''}" data-fccm-mode="guide">📖 ${biText('Ôn tập Guide (99/17)', 'Guide 99/17')}</button>
             <button type="button" class="act-btn" id="fccmGenAiBtn" title="Gemini AI">✨ +AI</button>
           </div>
         </div>
-        <div class="fccm-stats-strip">
+        ${state.fccmMode === 'guide' ? '' : `<div class="fccm-stats-strip">
           <span class="fccm-stat-pill"><b>${baseScope.length}</b> ${biText('câu phạm vi', 'in scope')}</span>
           <span class="fccm-stat-pill"><b>${doneInScope.length}</b> ${biText('đã làm', 'done')}</span>
           <span class="fccm-stat-pill"><b>${accuracyPct}</b> ${biText('tỷ lệ đúng', 'accuracy')}</span>
           <span class="fccm-stat-pill"><b>${bankTotal}</b> ${biText('tổng ngân hàng', 'total bank')}</span>
           ${state.fccmArtifactError ? `<span class="fccm-stat-pill" style="color:var(--red)">⚠ ${escapeHtml(state.fccmArtifactError)}</span>` : ''}
-        </div>
+        </div>`}
         ${filterBarHtml}
-        ${shelfSpinesHtml}
+        ${state.fccmMode === 'guide' ? '' : shelfSpinesHtml}
       </div>
       ${bodyHtml}
       <div class="fccm-footnote">${biText('Tích hợp ngân hàng câu hỏi song ngữ (222 câu) + bộ đề Artifact FCCM (989 câu / 23 bộ · 10 Đề Trộn Chuẩn). Tiến độ làm bài, đánh dấu ★ và câu sai được lưu cục bộ trên trình duyệt.', 'Includes 222 bilingual MCQs + 989 Artifact questions (23 topic/mock sets + 10 Deterministic Shuffled Exams). Progress, stars, and wrong queue persist locally in your browser.')}</div>
@@ -3027,6 +3063,12 @@ function renderFccm() {
   }
 
   bindFccmEvents({ questions, baseScope, totalQ, resetAttempt, submitAttempt });
+  if (state.fccmMode === 'guide') {
+    const host = document.getElementById('fccmGuideHost');
+    if (host) mountGuideStudy(host, getGuideStudyDeps());
+  } else {
+    hideGuidePopups();
+  }
 }
 
 function renderFccmStudyOrExamHtml(questions, q, formatTimer) {
@@ -4855,6 +4897,15 @@ function render(preserveScroll = false) {
   if (parsed.route !== 'fccm' && state.fccmTimerId) {
     clearInterval(state.fccmTimerId);
     state.fccmTimerId = null;
+  }
+  if (parsed.route !== 'fccm' && parsed.route !== 'learn' && parsed.route !== 'study') {
+    hideGuidePopups();
+  }
+  if (parsed.route === 'study') {
+    updateActiveTab('fccm');
+    state.fccmMode = 'guide';
+    renderFccm();
+    return;
   }
   updateActiveTab(parsed.route);
   if (parsed.route === 'home') renderHome();
