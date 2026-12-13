@@ -1,4 +1,4 @@
-const CACHE_NAME = 'learn-fidic-v43';
+const CACHE_NAME = 'learn-fidic-v44';
 const ASSETS = [
   './',
   './index.html',

@@ -62,6 +62,7 @@ const guideState = {
 
 const cache = {
   ed: {},
+  vi: {},
   sum: {},
   notes: null
 };
@@ -80,6 +81,24 @@ let autoTrSession = (() => {
 
 function esc(v) {
   return depsRef ? depsRef.escapeHtml(v) : String(v ?? '');
+}
+
+function getLang() {
+  return depsRef?.getLang?.() || 'bi';
+}
+
+function trGuide(ed, rawEn) {
+  const key = String(rawEn || '').trim();
+  if (!key) return '';
+  return (cache.vi[ed] && cache.vi[ed][key]) || '';
+}
+
+function formatBiLabel(vi, en, sep = ' · ') {
+  const lang = getLang();
+  if (lang === 'en') return esc(en || vi || '');
+  if (lang === 'vi') return esc(vi || en || '');
+  if (vi && en && vi !== en) return `${esc(vi)}${sep}${esc(en)}`;
+  return esc(vi || en || '');
 }
 
 function saveViewPrefs() {
@@ -133,18 +152,38 @@ async function fetchJsonAsset(filename, onProgress) {
 }
 
 async function loadEd(ed, showProg) {
-  if (cache.ed[ed]) return cache.ed[ed];
-  const file = ed === '1999' ? 'g99.json' : 'g17.json';
-  cache.ed[ed] = await fetchJsonAsset(file, showProg ? (got, total) => {
-    const $lp = document.getElementById('fgLoadPct');
-    const $lb = document.getElementById('fgLoadBar');
-    if ($lp) {
-      $lp.textContent = `${(got / 1048576).toFixed(1)} MB${total ? ` / ${(total / 1048576).toFixed(1)} MB` : ''}`;
-    }
-    if ($lb) {
-      $lb.style.width = `${total ? (got / total) * 100 : Math.min(95, got / 25000)}%`;
-    }
-  } : null);
+  const lang = getLang();
+  const tasks = [];
+  if (!cache.ed[ed]) {
+    const file = ed === '1999' ? 'g99.json' : 'g17.json';
+    tasks.push(
+      fetchJsonAsset(file, showProg ? (got, total) => {
+        const $lp = document.getElementById('fgLoadPct');
+        const $lb = document.getElementById('fgLoadBar');
+        if ($lp) {
+          $lp.textContent = `${(got / 1048576).toFixed(1)} MB${total ? ` / ${(total / 1048576).toFixed(1)} MB` : ''}`;
+        }
+        if ($lb) {
+          $lb.style.width = `${total ? (got / total) * 100 : Math.min(95, got / 25000)}%`;
+        }
+      } : null).then((data) => {
+        cache.ed[ed] = data;
+      })
+    );
+  }
+  if (lang !== 'en' && !cache.vi[ed]) {
+    const viFile = ed === '1999' ? 'g99-vi.json' : 'g17-vi.json';
+    tasks.push(
+      fetchJsonAsset(viFile)
+        .then((m) => {
+          cache.vi[ed] = m || {};
+        })
+        .catch(() => {
+          cache.vi[ed] = {};
+        })
+    );
+  }
+  if (tasks.length) await Promise.all(tasks);
   return cache.ed[ed];
 }
 
@@ -462,17 +501,27 @@ function renderHomeView() {
     </div>`;
 }
 
+function renderGuideParaBlock(ed, rawEn, renderedEnHtml, isCm = false) {
+  const lang = getLang();
+  const vi = trGuide(ed, rawEn);
+  if (lang === 'en' || !vi) return `<p>${renderedEnHtml}</p>`;
+  if (lang === 'vi') return `<p class="fg-vi-only">${hv(vi)}</p>`;
+  return `<div class="fg-bi-block"><p class="fg-en-p">${renderedEnHtml}</p><p class="fg-vi-p">${hv(vi)}</p></div>`;
+}
+
 function renderListView() {
   const g = cache.ed[guideState.ed];
-  return `<h2>${esc(GUIDE_TITLES[guideState.ed])}</h2>
+  const ed = guideState.ed;
+  return `<h2>${esc(GUIDE_TITLES[ed])}</h2>
     <p class="fg-lead">Chọn một Clause để đọc đối chiếu 3 sách. Mỗi dòng đếm số mốc thời gian có trong điều kiện chung.</p>
     <div class="fg-clist">
       ${g.clauses
         .map((c) => {
           const n = timeRows(c).length;
+          const cTitle = formatBiLabel(trGuide(ed, c.t), c.t);
           return `<a class="fg-ci" href="javascript:void(0)" data-fg-route="${hashFor(c.key)}">
-            <span class="n">Clause ${esc(c.no)}</span>${esc(c.t)}${n ? ` <span class="fg-tlc">${n} mốc thời gian</span>` : ''}
-            <small>${c.subs.map((s) => esc(`${s.no} ${s.t}`)).slice(0, 8).join(' · ')}${c.subs.length > 8 ? ' …' : ''}</small>
+            <span class="n">Clause ${esc(c.no)}</span>${cTitle}${n ? ` <span class="fg-tlc">${n} mốc thời gian</span>` : ''}
+            <small>${c.subs.map((s) => `${esc(s.no)} ${formatBiLabel(trGuide(ed, s.t), s.t, ' / ')}`).slice(0, 6).join(' · ')}${c.subs.length > 6 ? ' …' : ''}</small>
           </a>`;
         })
         .join('')}
@@ -481,13 +530,14 @@ function renderListView() {
 
 function renderClauseView(key) {
   const g = cache.ed[guideState.ed];
+  const ed = guideState.ed;
   const c = g.clauses.find((x) => x.key === key) || g.clauses.find((x) => x.no === key);
   if (!c) return renderListView();
   const i = g.clauses.indexOf(c);
   const tr = timeRows(c);
   const BK = c.books;
-  return `<div class="fg-small fg-muted" style="margin-bottom:6px"><a href="javascript:void(0)" data-fg-route="e${guideState.ed.slice(2)}">← ${esc(GUIDE_TITLES[guideState.ed])}</a></div>
-    <h2>Clause ${esc(c.no)}: ${esc(c.t)}</h2>
+  return `<div class="fg-small fg-muted" style="margin-bottom:6px"><a href="javascript:void(0)" data-fg-route="e${ed.slice(2)}">← ${esc(GUIDE_TITLES[ed])}</a></div>
+    <h2>Clause ${esc(c.no)}: ${formatBiLabel(trGuide(ed, c.t), c.t)}</h2>
     <div class="fg-tools">
       <button type="button" class="fg-chip ${guideState.hl ? 'on' : ''}" id="fgToggleHl" aria-pressed="${guideState.hl}">🎨 Tô mốc thời gian &amp; câu lưu ý</button>
       <button type="button" class="fg-chip ${guideState.diff ? 'on' : ''}" id="fgToggleDiff" aria-pressed="${guideState.diff}">📐 Gạch chân khác biệt 3 quyển</button>
@@ -505,32 +555,32 @@ function renderClauseView(key) {
         : ''
     }
     <div class="fg-cl">
-      <aside class="fg-rail">${c.subs.map((s, j) => `<a href="javascript:void(0)" data-fg-go="${sid(c.key, s.no, j)}"><b>${esc(s.no)}</b><span>${esc(s.t)}</span></a>`).join('')}</aside>
+      <aside class="fg-rail">${c.subs.map((s, j) => `<a href="javascript:void(0)" data-fg-go="${sid(c.key, s.no, j)}"><b>${esc(s.no)}</b><span>${formatBiLabel(trGuide(ed, s.t), s.t, ' · ')}</span></a>`).join('')}</aside>
       <div class="fg-rd">
-        ${clauseNotes(guideState.ed, c.key)}
-        ${c.intro.length ? `<details class="fg-intro" open><summary>Guide: introduction to Clause ${esc(c.no)}</summary>${c.intro.map((t) => `<p>${hl(t, true)}</p>`).join('')}</details>` : ''}
+        ${clauseNotes(ed, c.key)}
+        ${c.intro.length ? `<details class="fg-intro" open><summary>${getLang() === 'en' ? `Guide: introduction to Clause ${esc(c.no)}` : `Giới thiệu Chương ${esc(c.no)} (Guide Introduction)`}</summary>${c.intro.map((t) => renderGuideParaBlock(ed, t, hl(t, true), true)).join('')}</details>` : ''}
         ${c.subs
           .map((s, j) => {
             const showCols = BK.filter((b) => s.gc[b] && s.gc[b].length);
-            const MK = noteMarks(guideState.ed, c.key, s.no, j);
+            const MK = noteMarks(ed, c.key, s.no, j);
             const gcHtml = showCols.length
               ? `<div class="fg-gcs n${showCols.length}">${showCols
                   .map((b) => {
                     const others = showCols.filter((o) => o !== b).map((o) => s.gc[o]);
                     const label =
-                      guideState.ed === '1999'
+                      ed === '1999'
                         ? { RB: 'CONS – Red Book', YB: 'P&DB – Yellow Book', SB: 'EPCT – Silver Book' }[b]
                         : `${BOOK_NAMES[b]} 2017`;
-                    return `<div class="fg-gc ${b}"><h4>${label}</h4>${s.gc[b].map((p, pi) => `<p>${gcP(p, others, MK, b, pi, c.key, s.no)}</p>`).join('')}</div>`;
+                    return `<div class="fg-gc ${b}"><h4>${label}</h4>${s.gc[b].map((p, pi) => renderGuideParaBlock(ed, p, gcP(p, others, MK, b, pi, c.key, s.no), false)).join('')}</div>`;
                   })
                   .join('')}</div>`
               : '';
             return `<section class="fg-sc" id="${sid(c.key, s.no, j)}">
-              <div class="fg-sch"><span class="no">${esc(s.no)}</span><h3>${esc(s.t)}</h3>${s.books.length < 3 ? `<span class="pg">(${s.books.join(', ')})</span>` : ''}${s.pg ? `<span class="pg">Guide p. ${esc(s.pg)}</span>` : ''}</div>
-              ${kbBox(guideState.ed, c.key, s)}
+              <div class="fg-sch"><span class="no">${esc(s.no)}</span><h3>${formatBiLabel(trGuide(ed, s.t), s.t)}</h3>${s.books.length < 3 ? `<span class="pg">(${s.books.join(', ')})</span>` : ''}${s.pg ? `<span class="pg">Guide p. ${esc(s.pg)}</span>` : ''}</div>
+              ${kbBox(ed, c.key, s)}
               ${gcHtml}
               ${s.ref ? `<div class="fg-ref">Earlier FIDIC equivalents: ${esc(s.ref)}</div>` : ''}
-              ${s.cm.length ? `<div class="fg-lbl">Guide commentary</div>${s.cm.map((t) => `<p>${hl(t, true)}</p>`).join('')}` : ''}
+              ${s.cm.length ? `<div class="fg-lbl">${getLang() === 'en' ? 'Guide commentary' : 'Bình luận của Contract Guide (Guide commentary)'}</div>${s.cm.map((t) => renderGuideParaBlock(ed, t, hl(t, true), true)).join('')}` : ''}
             </section>`;
           })
           .join('')}
@@ -547,26 +597,46 @@ function renderSummaryView(ed, key) {
   const c = S.clauses.find((x) => x.key === key) || S.clauses[0];
   const e2 = ed.slice(2);
   const ci = S.clauses.indexOf(c);
+  const lang = getLang();
   const hlt = (t) => (guideState.hl ? esc(t).replace(TIME_RE, (m) => `<mark class="fg-tl">${m}</mark>`) : esc(t));
   return `<h2>📝 ${ed} Summary</h2>
-    <p class="fg-lead">Ý chính ngắn gọn bằng tiếng Anh cho từng Sub-Clause${
+    <p class="fg-lead">Ý chính từng Sub-Clause (${lang === 'bi' ? 'Song ngữ Việt – Anh' : lang === 'vi' ? 'Tiếng Việt' : 'Tiếng Anh'})${
       ed === '2017'
-        ? ' (dòng đầu là Red Book 2017; nhãn YB/SB là điểm khác; ⚖️ là quyền khiếu nại)'
-        : ' (Red Book 1999; Clause 5 và 12 có thêm bản YB/SB)'
-    }. Bấm vào từ tiếng Anh để tra nghĩa.</p>
+        ? ' · dòng đầu là Red Book 2017; nhãn YB/SB là điểm khác; ⚖️ là quyền khiếu nại'
+        : ' · Red Book 1999; Clause 5 và 12 có thêm bản YB/SB'
+    }.</p>
     <div class="fg-filt">${S.clauses
       .map(
         (x) =>
-          `<button type="button" class="fg-chip ${x.key === c.key ? 'on' : ''}" data-fg-route="sum${e2}-c${x.key}" title="${esc(x.t)}">${esc(x.no)}${x.key.endsWith('b') ? ' YB/SB' : ''}</button>`
+          `<button type="button" class="fg-chip ${x.key === c.key ? 'on' : ''}" data-fg-route="sum${e2}-c${x.key}" title="${esc(x.tVi || x.t)}">${esc(x.no)}${x.key.endsWith('b') ? ' YB/SB' : ''}</button>`
       )
       .join('')}</div>
-    <h3 style="margin:12px 0 8px">Clause ${esc(c.no)}: ${esc(c.t)} <a class="fg-small" href="javascript:void(0)" data-fg-route="e${e2}-c${c.key}">Mở đối chiếu Guide đầy đủ →</a></h3>
-    <div class="fg-scroll"><table class="fg-table sumt"><thead><tr><th style="width:210px">Sub-Clause</th><th>Key points</th></tr></thead><tbody>${c.subs
+    <h3 style="margin:12px 0 8px">Clause ${esc(c.no)}: ${formatBiLabel(c.tVi, c.t)} <a class="fg-small" href="javascript:void(0)" data-fg-route="e${e2}-c${c.key}">Mở đối chiếu Guide đầy đủ →</a></h3>
+    <div class="fg-scroll"><table class="fg-table sumt"><thead><tr><th style="width:230px">Sub-Clause</th><th>Key points</th></tr></thead><tbody>${c.subs
       .map(
         (s) =>
-          `<tr><td><a href="javascript:void(0)" data-fg-jump="${ed}|${esc(s.no)}|"><b>${esc(s.no)}</b></a> ${esc(s.t)}${s.books.length < 3 ? ` <span class="pg">(${s.books.join(', ')})</span>` : ''}</td><td class="fg-rd" style="font-size:15.5px">${s.pts
-            .map((p) => `<div style="margin:2px 0 6px">${p.b ? btBadge(p.b) : ''}${hlt(p.t)}</div>`)
-            .join('')}${s.ent ? `<div class="fg-small">⚖️ ${esc(s.ent)}</div>` : ''}</td></tr>`
+          `<tr><td><a href="javascript:void(0)" data-fg-jump="${ed}|${esc(s.no)}|"><b>${esc(s.no)}</b></a> ${formatBiLabel(s.tVi, s.t)}${s.books.length < 3 ? ` <span class="pg">(${s.books.join(', ')})</span>` : ''}</td><td class="fg-rd" style="font-size:15px">${s.pts
+            .map((p) => {
+              const badge = p.b ? btBadge(p.b) : '';
+              const viHtml = p.tVi ? `<div class="fg-sum-vi">${badge}${hv(p.tVi)}</div>` : '';
+              const enHtml = `<div class="${lang === 'bi' && p.tVi ? 'fg-sum-en' : ''}">${lang === 'bi' && p.tVi ? '' : badge}${hlt(p.t)}</div>`;
+              if (lang === 'en') return `<div style="margin:2px 0 8px">${badge}${hlt(p.t)}</div>`;
+              if (lang === 'vi') return `<div style="margin:2px 0 8px">${viHtml || `${badge}${hlt(p.t)}`}</div>`;
+              return `<div style="margin:2px 0 10px">${viHtml}${enHtml}</div>`;
+            })
+            .join('')}${
+            s.ent || s.entVi
+              ? `<div class="fg-small" style="margin-top:4px">⚖️ ${
+                  lang === 'en'
+                    ? esc(s.ent || s.entVi)
+                    : lang === 'vi'
+                    ? hv(s.entVi || s.ent)
+                    : s.entVi && s.ent && s.entVi !== s.ent
+                    ? `<span>${hv(s.entVi)}</span> <span class="fg-muted">(${esc(s.ent)})</span>`
+                    : esc(s.entVi || s.ent)
+                }</div>`
+              : ''
+          }</td></tr>`
       )
       .join('')}</tbody></table></div>
     <div class="fg-pn">
@@ -670,17 +740,28 @@ function renderGpView() {
     guideState.gpq = { i: Math.floor(Math.random() * cards.length), ans: null, score: 0, n: 0 };
   }
   const q = cards[guideState.gpq?.i || 0];
+  const lang = getLang();
   return `<h2>🏅 FIDIC Golden Principles (2019)</h2>
     <p class="fg-lead">Năm Nguyên tắc Vàng mà Điều kiện Riêng không được vi phạm. Ôn bằng thẻ, làm câu hỏi nhanh bên dưới, rồi đọc bản song ngữ đầy đủ.</p>
     <div class="fg-gpgrid">${cards
-      .map((c) => `<div class="fg-gpc fg-rd" style="font-size:15px"><b>GP${c.n}</b> · <span style="font-size:13.5px">${esc(c.t)}</span><p style="margin:6px 0 0">${esc(c.en)}</p></div>`)
+      .map(
+        (c) =>
+          `<div class="fg-gpc fg-rd" style="font-size:15px"><b>GP${c.n}</b> · <span style="font-size:13.5px">${esc(c.t)}</span>${
+            lang === 'vi'
+              ? `<p class="fg-vi-only" style="margin:6px 0 0">${esc(c.vn)}</p>`
+              : lang === 'en'
+              ? `<p style="margin:6px 0 0">${esc(c.en)}</p>`
+              : `<p style="margin:6px 0 4px">${esc(c.en)}</p><p class="fg-vi-p">${esc(c.vn)}</p>`
+          }</div>`
+      )
       .join('')}</div>
     ${
       q
         ? `<h3>Câu hỏi nhanh: đây là GP nào?</h3>
            <div class="fg-card fg-qz" style="cursor:default;min-height:170px;margin-bottom:16px">
              <span class="fg-small fg-muted">Điểm: ${guideState.gpq.score}/${guideState.gpq.n}</span>
-             <div class="q" style="font-size:clamp(17px,2.1vw,21px)">${esc(q.en)}</div>
+             <div class="q" style="font-size:clamp(17px,2.1vw,21px)">${lang === 'vi' ? esc(q.vn) : esc(q.en)}</div>
+             ${lang === 'bi' ? `<div class="fg-vi-p" style="font-size:14px">${esc(q.vn)}</div>` : ''}
              <div class="fg-ctr">${cards
                .map(
                  (c) =>
@@ -767,7 +848,7 @@ function renderVocabView() {
 function renderSearchView() {
   const q = guideState.query.trim();
   if (q.length < 3) {
-    return `<h2>🔍 Tìm trong Contract Guide</h2><p class="fg-lead">Gõ ít nhất 3 ký tự tiếng Anh (VD: <code>time-bar</code>, <code>DAAB</code>, <code>Taking-Over</code>) vào ô tìm kiếm phía trên để tra xuyên suốt cả hai cuốn Guide 1999 &amp; 2017.</p>`;
+    return `<h2>🔍 Tìm trong Contract Guide</h2><p class="fg-lead">Gõ ít nhất 3 ký tự tiếng Anh hoặc tiếng Việt (VD: <code>time-bar</code>, <code>DAAB</code>, <code>Taking-Over</code>, <code>Thông báo Khiếu nại</code>) vào ô tìm kiếm phía trên để tra xuyên suốt hai cuốn Guide 1999 &amp; 2017.</p>`;
   }
   const ql = q.toLowerCase();
   const hits = [];
@@ -776,9 +857,14 @@ function renderSearchView() {
       c.subs.forEach((s, j) => {
         const texts = [...Object.values(s.gc || {}).flat(), ...(s.cm || [])];
         for (const t of texts) {
-          const i = t.toLowerCase().indexOf(ql);
-          if (i >= 0) {
-            hits.push({ ed, c, s, j, t, i });
+          const vi = trGuide(ed, t);
+          const iEn = t.toLowerCase().indexOf(ql);
+          const iVi = vi ? vi.toLowerCase().indexOf(ql) : -1;
+          if (iEn >= 0 || iVi >= 0) {
+            const src = iVi >= 0 ? vi : t;
+            const i = iVi >= 0 ? iVi : iEn;
+            const alt = iVi >= 0 ? t : vi;
+            hits.push({ ed, c, s, j, t: src, alt, i });
             break;
           }
         }
@@ -793,9 +879,11 @@ function renderSearchView() {
         .map((h) => {
           const a = Math.max(0, h.i - 90);
           const b = Math.min(h.t.length, h.i + q.length + 140);
+          const subTitle = formatBiLabel(trGuide(h.ed, h.s.t), h.s.t);
           return `<a href="javascript:void(0)" data-fg-jump="${h.ed}|${esc(h.s.no)}|">
-            <small>${h.ed} · Clause ${esc(h.c.no)} · ${esc(h.s.no)} ${esc(h.s.t)}</small>
-            ${a ? '…' : ''}${esc(h.t.slice(a, h.i))}<mark class="fg-hit">${esc(h.t.slice(h.i, h.i + q.length))}</mark>${esc(h.t.slice(h.i + q.length, b))}…
+            <small>${h.ed} · Clause ${esc(h.c.no)} · ${esc(h.s.no)} ${subTitle}</small>
+            <div>${a ? '…' : ''}${esc(h.t.slice(a, h.i))}<mark class="fg-hit">${esc(h.t.slice(h.i, h.i + q.length))}</mark>${esc(h.t.slice(h.i + q.length, b))}…</div>
+            ${h.alt && getLang() === 'bi' ? `<div class="fg-small fg-muted" style="margin-top:3px">${esc(h.alt.slice(0, 180))}${h.alt.length > 180 ? '…' : ''}</div>` : ''}
           </a>`;
         })
         .join('') || '<p>Không tìm thấy trong hai cuốn Guide.</p>'
@@ -1452,6 +1540,8 @@ async function renderCurrentRoute(preserveScroll = false) {
   } else {
     const root = document.getElementById('fgRoot');
     root.querySelectorAll('[data-fg-ed]').forEach((b) => b.classList.toggle('on', b.dataset.fgEd === guideState.ed));
+    const clBtn = root.querySelector('.fg-nav button:nth-child(2)');
+    if (clBtn) clBtn.dataset.fgRoute = `e${guideState.ed.slice(2)}`;
     const vocBtn = root.querySelector('[data-fg-route="vocab"]');
     if (vocBtn) vocBtn.textContent = `🃏 Danh sách từ${vocabLen ? ` (${vocabLen})` : ''}`;
     root.querySelectorAll('.fg-nav [data-fg-route]').forEach((b) => {
@@ -1472,7 +1562,7 @@ async function renderCurrentRoute(preserveScroll = false) {
     if (isClauseMatch) {
       guideState.ed = isClauseMatch[1] === '99' ? '1999' : '2017';
       saveViewPrefs();
-      if (!cache.ed[guideState.ed]) {
+      if (!cache.ed[guideState.ed] || (getLang() !== 'en' && !cache.vi[guideState.ed])) {
         $main.innerHTML = `<div class="fg-load">Đang tải ${esc(GUIDE_TITLES[guideState.ed])}… <span id="fgLoadPct"></span><b><i id="fgLoadBar"></i></b></div>`;
         await loadEd(guideState.ed, true);
       }
@@ -1497,7 +1587,7 @@ async function renderCurrentRoute(preserveScroll = false) {
     } else if (h === 'vocab') {
       bodyHtml = renderVocabView();
     } else if (h === 'search') {
-      if (guideState.query.trim().length >= 3 && (!cache.ed['1999'] || !cache.ed['2017'])) {
+      if (guideState.query.trim().length >= 3 && (!cache.ed['1999'] || !cache.ed['2017'] || (getLang() !== 'en' && (!cache.vi['1999'] || !cache.vi['2017'])))) {
         $main.innerHTML = '<div class="fg-load">Đang tải toàn văn hai cuốn Guide để tìm kiếm…</div>';
         await Promise.all([loadEd('1999', false), loadEd('2017', false)]);
       }

@@ -3047,3 +3047,36 @@ mark.fg-hit { background: var(--yel-soft); color: inherit; border-radius: 2px; p
   .fg-sx { max-width: none; margin-left: 0; }
   .fg-pop { left: 12px !important; right: 12px; top: auto !important; bottom: 12px; width: auto; }
 }
+
+.fg-bi-block { margin-bottom: 10px; }
+.fg-bi-block .fg-en-p { margin: 0 0 4px; }
+.fg-bi-block .fg-vi-p,
+.fg-gpgrid .fg-vi-p,
+.fg-qz .fg-vi-p {
+  margin: 0;
+  font-family: var(--fb);
+  font-size: 14px;
+  line-height: 1.58;
+  color: var(--ink2);
+  padding-left: 10px;
+  border-left: 2.5px solid color-mix(in srgb, var(--teal) 55%, transparent);
+}
+.fg-vi-only {
+  font-family: var(--fb);
+  font-size: 14.8px;
+  line-height: 1.62;
+}
+.fg-sum-vi {
+  font-family: var(--fb);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.fg-sum-en {
+  font-family: "Source Serif 4", Georgia, serif;
+  font-size: 13.8px;
+  color: var(--mute);
+  margin-top: 2px;
+  line-height: 1.5;
+}

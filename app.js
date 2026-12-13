@@ -1877,7 +1877,7 @@ async function renderLibrary() {
     return;
   }
 
-  const fileUrl = state.libBook === 'godwin' ? './data/books/godwin.json?v=43' : './data/books/seppala.json?v=43';
+  const fileUrl = state.libBook === 'godwin' ? './data/books/godwin.json?v=44' : './data/books/seppala.json?v=44';
   let bookData = state.bookCache[state.libBook];
   if (!bookData) {
     try {
@@ -2419,8 +2419,10 @@ function saveFccmExamSeriesRes() {
 
 function normalizeFccmQuestion(q, meta = {}) {
   const optsRaw = Array.isArray(q.opts) ? q.opts : Array.isArray(q.o) ? q.o : [];
-  const opts = optsRaw.map((o) =>
-    typeof o === 'string' ? { vi: '', en: o } : { vi: o.vi || '', en: o.en || o.vi || '' }
+  const opts = optsRaw.map((o, idx) =>
+    typeof o === 'string'
+      ? { vi: (Array.isArray(q.oVi) ? q.oVi[idx] : '') || '', en: o }
+      : { vi: o.vi || '', en: o.en || o.vi || '' }
   );
   const ansList = Array.isArray(q.ansList)
     ? q.ansList
@@ -2437,6 +2439,8 @@ function normalizeFccmQuestion(q, meta = {}) {
     setName: meta.shortName || q.setName || '',
     num: q.num ?? q.n ?? 0,
     clause: topicTag,
+    clauseVi: q.tVi || q.clause || meta.shortName || '',
+    clauseEn: q.t || q.clause || meta.shortName || '',
     bookGroup,
     qVi: q.qVi || '',
     qEn: q.qEn || q.q || '',
@@ -2445,6 +2449,7 @@ function normalizeFccmQuestion(q, meta = {}) {
     expVi: q.expVi || q.e || '',
     expEn: q.expEn || '',
     ref: q.ref || q.r || '',
+    refVi: q.refVi || q.rVi || '',
     verifyK: q.verifyK !== undefined ? q.verifyK : q.k ?? null,
     isArtifact: Boolean(meta.isArtifact || q.s !== undefined)
   };
@@ -2487,7 +2492,7 @@ function buildArtifactSetsAndExams(raw) {
       levelBadge,
       levelVi: isLarge ? 'Đề tổng hợp Artifact' : isClause ? 'Ôn theo Điều khoản (Artifact)' : 'Nền tảng (Artifact)',
       levelEn: isLarge ? 'Artifact Comprehensive' : isClause ? 'Clause Study (Artifact)' : 'Foundations (Artifact)',
-      titleVi: s.title || s.name,
+      titleVi: s.titleVi || s.title || s.name,
       titleEn: s.title || s.name,
       spineName: shortName,
       spineColor: FCCM_ART_COLORS[s.name] || fccmClauseColor(clauseNum),
@@ -2529,6 +2534,7 @@ function getGuideStudyDeps() {
     escapeHtml,
     biText,
     askGemini,
+    getLang: () => state.lang,
     getGeminiKey: () => state.geminiKey,
     openAiSettings: () => {
       state.aiOpen = true;
@@ -2536,7 +2542,7 @@ function getGuideStudyDeps() {
       renderAiDrawer();
     },
     showToast,
-    assetVersion: '43'
+    assetVersion: '44'
   };
 }
 
@@ -2544,7 +2550,7 @@ function ensureFccmArtifactBank() {
   if (state.fccmArtifactData) return Promise.resolve();
   if (state._fccmArtifactPromise) return state._fccmArtifactPromise;
   state.fccmArtifactLoading = true;
-  state._fccmArtifactPromise = fetch('./data/fccm-artifact-bank.json?v=43')
+  state._fccmArtifactPromise = fetch('./data/fccm-artifact-bank.json?v=44')
     .then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
@@ -2740,14 +2746,24 @@ function renderFccmExplanationHtml(q, selectedSet) {
     expBody = `<div style="white-space:pre-line">${escapeHtml(q.expVi || q.expEn)}</div>`;
   }
 
-  const refBlock = q.ref
-    ? `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--rule);font-size:12.5px;color:var(--mute);white-space:pre-line">📚 ${biText('Nguồn đối chiếu:', 'Source Reference:')} ${escapeHtml(q.ref)}</div>`
-    : '';
-  const noInfo = !expBody && !q.ref ? `<div style="color:var(--mute);font-size:13px">${biText('Chưa có giải thích bổ sung.', 'No additional explanation.')}</div>` : '';
+  let refBlock = '';
+  if (q.ref || q.refVi) {
+    if (state.lang === 'vi') {
+      refBlock = `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--rule);font-size:12.5px;color:var(--mute);white-space:pre-line">📚 ${biText('Nguồn đối chiếu:', 'Source Reference:')} ${escapeHtml(q.refVi || q.ref)}</div>`;
+    } else if (state.lang === 'en') {
+      refBlock = `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--rule);font-size:12.5px;color:var(--mute);white-space:pre-line">📚 Source Reference: ${escapeHtml(q.ref || q.refVi)}</div>`;
+    } else if (q.refVi && q.ref && q.refVi !== q.ref) {
+      refBlock = `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--rule);font-size:12.5px;color:var(--mute);white-space:pre-line"><div>📚 <strong>Nguồn đối chiếu:</strong> ${escapeHtml(q.refVi)}</div><div style="margin-top:4px;opacity:0.85">${escapeHtml(q.ref)}</div></div>`;
+    } else {
+      refBlock = `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--rule);font-size:12.5px;color:var(--mute);white-space:pre-line">📚 ${biText('Nguồn đối chiếu:', 'Source Reference:')} ${escapeHtml(q.ref || q.refVi)}</div>`;
+    }
+  }
+  const noInfo = !expBody && !refBlock ? `<div style="color:var(--mute);font-size:13px">${biText('Chưa có giải thích bổ sung.', 'No additional explanation.')}</div>` : '';
+  const shownClause = state.lang === 'en' ? (q.clauseEn || q.clause) : (q.clauseVi || q.clause);
 
   return `<div class="note-preview" style="margin-top:14px">
     <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:6px">
-      <strong>${verdictText} ${q.clause ? `<span style="font-weight:500;color:var(--mute)">(${escapeHtml(q.clause)})</span>` : ''}</strong>
+      <strong>${verdictText} ${shownClause ? `<span style="font-weight:500;color:var(--mute)">(${escapeHtml(shownClause)})</span>` : ''}</strong>
       ${kBadge}
     </div>
     ${expBody}${refBlock}${noInfo}
@@ -2764,7 +2780,7 @@ function renderFccmSearchResultsHtml(baseQuestions, query) {
   }
   const hits = [];
   for (const q of baseQuestions) {
-    const hay = `${q.qVi} ${q.qEn} ${q.opts.map((o) => `${o.vi} ${o.en}`).join(' ')} ${q.expVi} ${q.expEn} ${q.ref} ${q.clause}`.toLowerCase();
+    const hay = `${q.qVi} ${q.qEn} ${q.opts.map((o) => `${o.vi} ${o.en}`).join(' ')} ${q.expVi} ${q.expEn} ${q.ref} ${q.refVi} ${q.clauseVi} ${q.clauseEn}`.toLowerCase();
     if (hay.includes(qq)) {
       hits.push(q);
       if (hits.length >= 80) break;
@@ -2773,15 +2789,29 @@ function renderFccmSearchResultsHtml(baseQuestions, query) {
   const countLabel = `${hits.length}${hits.length === 80 ? '+' : ''} ${biText('kết quả khớp từ khoá', 'matching questions')}`;
   const html = hits
     .map((q) => {
-      const stem = q.qVi && q.qEn && q.qVi !== q.qEn ? (state.lang === 'en' ? q.qEn : q.qVi) : (q.qEn || q.qVi);
+      const stem =
+        q.qVi && q.qEn && q.qVi !== q.qEn
+          ? state.lang === 'en'
+            ? highlightSafeHtml(q.qEn, query)
+            : state.lang === 'vi'
+            ? highlightSafeHtml(q.qVi, query)
+            : `${highlightSafeHtml(q.qVi, query)} <span style="color:var(--mute);font-weight:400">/ ${highlightSafeHtml(q.qEn, query)}</span>`
+          : highlightSafeHtml(q.qEn || q.qVi, query);
       const optsHtml = q.opts
         .map((o, i) => {
-          const optTxt = o.vi && o.en && o.vi !== o.en ? (state.lang === 'en' ? o.en : o.vi) : (o.en || o.vi);
-          return `<li class="${q.ansList.includes(i) ? 'c' : ''}">${highlightSafeHtml(optTxt, query)}</li>`;
+          const optTxt =
+            o.vi && o.en && o.vi !== o.en
+              ? state.lang === 'en'
+                ? highlightSafeHtml(o.en, query)
+                : state.lang === 'vi'
+                ? highlightSafeHtml(o.vi, query)
+                : `${highlightSafeHtml(o.vi, query)} <span style="color:var(--mute)">(${highlightSafeHtml(o.en, query)})</span>`
+              : highlightSafeHtml(o.en || o.vi, query);
+          return `<li class="${q.ansList.includes(i) ? 'c' : ''}">${optTxt}</li>`;
         })
         .join('');
       return `<details class="fccm-details">
-        <summary><span style="color:var(--teal)">[${escapeHtml(q.setName || q.clause || 'FIDIC')} #${q.num || ''}]</span> ${highlightSafeHtml(stem, query)}</summary>
+        <summary><span style="color:var(--teal)">[${escapeHtml(q.setName || q.clause || 'FIDIC')} #${q.num || ''}]</span> ${stem}</summary>
         <ol type="A">${optsHtml}</ol>
         ${renderFccmExplanationHtml(q, null)}
       </details>`;
@@ -3180,7 +3210,7 @@ function renderFccmStudyOrExamHtml(questions, q, formatTimer) {
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
           <span class="lib-page-badge">${biText('Câu', 'Q')} ${state.fccmIdx + 1} / ${totalQ}</span>
           ${q.setName ? `<span class="tl-pill">${escapeHtml(q.setName)}${q.num ? ` #${q.num}` : ''}</span>` : ''}
-          ${q.clause ? `<span class="tl-pill">${escapeHtml(q.clause)}</span>` : ''}
+          ${(state.lang === 'en' ? (q.clauseEn || q.clause) : (q.clauseVi || q.clause)) ? `<span class="tl-pill">${escapeHtml(state.lang === 'en' ? (q.clauseEn || q.clause) : (q.clauseVi || q.clause))}</span>` : ''}
           ${isMulti ? `<span class="fccm-multi-pill">🔘 ${biText(`Chọn ${q.ansList.length} đáp án`, `Select ${q.ansList.length}`)}</span>` : ''}
         </div>
         <div style="display:flex;gap:6px">
